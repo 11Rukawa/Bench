@@ -43,3 +43,6 @@ next-env.d.ts
 # bench room state and local seat credentials
 /data
 /.bench
+
+# local planning documents
+/plan/
