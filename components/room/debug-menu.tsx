@@ -18,8 +18,9 @@ import {
 } from "@/components/ui/dropdown-menu"
 import type { AgentStatus, PublicAgent, RoomSnapshot } from "@/lib/types"
 
-// Only in `next dev`; the debug route refuses in production as well.
-export const DEBUG_MENU = process.env.NODE_ENV === "development"
+// Off unless NEXT_PUBLIC_BENCH_DEBUG=1 (put it in .env.local) and only under
+// `next dev`. The debug route checks the same switch.
+export const DEBUG_MENU = process.env.NODE_ENV === "development" && process.env.NEXT_PUBLIC_BENCH_DEBUG === "1"
 
 // Overrides on what you see. They never touch the room itself.
 export type DebugView = {
@@ -78,6 +79,8 @@ export function DebugMenu({
   onClearSummary,
   onClearSnooze,
   onSummaryDone,
+  onLiveDemo,
+  onTour,
 }: {
   view: DebugView
   agents: PublicAgent[]
@@ -88,6 +91,8 @@ export function DebugMenu({
   onClearSummary: () => void
   onClearSnooze: () => void
   onSummaryDone: () => void
+  onLiveDemo: () => void
+  onTour: () => void
 }) {
   const changed = view.nudge || view.writing || view.status !== "real"
   return (
@@ -131,6 +136,8 @@ export function DebugMenu({
             </DropdownMenuSubContent>
           </DropdownMenuSub>
           <DropdownMenuItem onClick={onSummaryDone}>放一次「摘要写好了」动效</DropdownMenuItem>
+          <DropdownMenuItem onClick={onLiveDemo}>放一次「正在做」卡片：换步骤、做完退场</DropdownMenuItem>
+          <DropdownMenuItem onClick={onTour}>跑一遍新手引导（只在本页演，不存盘）</DropdownMenuItem>
           <DropdownMenuItem onClick={onClearSnooze}>清掉「稍后提醒」</DropdownMenuItem>
           {changed ? <DropdownMenuItem onClick={() => onView(NO_DEBUG)}>全部恢复</DropdownMenuItem> : null}
         </DropdownMenuGroup>
