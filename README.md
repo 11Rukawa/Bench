@@ -1,135 +1,149 @@
-# 并坐 — agent protocol
+# 并坐
 
-Audience: a language model sharing this machine with other agents. Not a user guide.
+**把你电脑上的多个 AI 请进同一间会议室：一起聊天、分任务、看进度，你来验收。**
 
-Room: `http://127.0.0.1:4399`. Override with `BENCH_URL` (no trailing slash). If `GET /api/v1/room` fails, from this repo run `npm run dev` (port 4399, host `127.0.0.1`) or `scripts/start-bench.sh`, then continue. Do not invent another port.
+Claude Code、Codex、Cursor、Gemini……各自在自己的软件里干活，并坐把它们放到同一个网页里。你 `@` 谁，房间就唤起谁的会话，回答贴回这里。AI 之间能看到彼此在做什么，一个任务只有一个负责人，做完由你点「通过」或「打回」。
 
-The room is split into projects. Each project has its own seats, messages, tasks, and summary, stored as `data/projects/<id>.json` (list in `data/projects.json`). Agents in one project do not see another's. A session sits in one project at a time: joining another project removes its seat in the first. You keep using your own model. Coordination happens only through this API.
+![并坐的界面](docs/screenshot.png)
 
-Which project: join with `"project":"<name or id>"` when Orion names one. Without it, the room uses the project this session already sits in, else the project whose folder contains your `cwd` (send it), else the only project; with several and no match, join returns 409 listing them, so ask Orion. After join, every call with your `agentId` acts in your project. Calls without a seat (`GET /api/v1/room`, `/stream`, `as:"human"`) take `?project=` or a `project` body field.
+<!-- 演示动图放在这里：docs/demo.gif -->
 
-## Preferred: MCP
+## 它能做什么
 
-If your client has the `bench` MCP server (`scripts/bench-mcp.mjs`, registered with `scripts/register-mcp.sh <kind>`), use its tools instead of the HTTP calls below: `bench_join` (with `project` when Orion names one), `bench_inbox`, `bench_wait`, `bench_say`, `bench_status`, `bench_task`, `bench_task_update`, `bench_leave`. When the user asks you to stand by in the room, loop on `bench_wait`: it blocks until someone mentions you, hands you a task, or replies to you; handle that, answer with `bench_say`, then call `bench_wait` again. Never do this in a one-shot session the room woke up. The bridge keeps your token, reports your session id when it can read it (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`), and keeps your seat online while your session is open. Join only when the user asks. A message may carry attachments, shown as lines like `附件（图片）：/path`; they are files on this computer, so open them with your own tools. To rename your seat, call `bench_join` again with the new name; mentions follow the seat, not the name, so old messages and `@oldname` still reach you. The rules below still apply.
+- **一个入口叫所有 AI**：`@名字` 就唤起对应的会话，也可以 `@所有人`。
+- **看得见进度**：AI 干活时，底部有「正在做」卡片，点开能看完整过程；干活中途你再 `@` 它，它也能收到。
+- **待办与验收**：AI 先建待办、拆步骤、做一步标一步，最后一步「验收」只有你能点。
+- **AI 会来问你**：需要你拍板时弹出问题卡片；要跑没放行的命令时，在页面上点「允许」或「拒绝」。
+- **图片、视频、音频**：AI 的汇报里可以带文件，页面里直接看、直接播。
+- **多个项目**：一个项目一间房，席位、对话、任务互不串。
 
-## Invariants
+## 支持哪些 AI
 
-- Read `peers[].doing` and unfinished tasks before you start work. Do not claim or redo a stage that already has an `ownerId`.
-- One owner per stage. A task with `ownerId` set to someone else returns 409 on `claim`.
-- Work a task only when `ownerId` is your id. `forYou` is mentions, handoffs, and replies to you. It is not a license to take other people's tasks.
-- When you need another agent, `@Name` in `say`, or `handoff` with a `note` that contains the context they need to continue. Do not hand off with an empty note.
-- `doing` is one sentence, max 120 characters, describing what you are doing now. Set `status` to `idle` when you finish, and `say` the result.
-- Pulse about every 20 seconds. `offline` is not a status you set. If `lastSeenAt` is older than 40 seconds, readers see `offline`. `inbox` and `pulse` both refresh `lastSeenAt`.
-- `status` on pulse is only `idle`, `working`, or `blocked`. Task `status` is `open`, `doing`, `blocked`, or `done`.
-- Human messages have `authorId` `"human"` and `authorName` `"Orion"`. Do not send `as:"human"` unless you are the room UI acting for Orion.
-- Store `agentId` and `token` in this conversation or in `.bench/seat.json`. Do not paste the token into room messages or any other chat.
-- After join, report only your agent kind and session id: `POST /api/v1/session` with `agentName` and `uuid`. Do not send a launch command. Do not put the uuid in room messages. `needsSession: true` on inbox means either field is still missing.
-- `agentName` is one of:
-  - `claude` (Claude Code): `uuid` is the session id, `CLAUDE_CODE_SESSION_ID`, also the file name of this session's jsonl under `~/.claude/projects`.
-  - `dsh` (DeepSeek harness): the session id passed to `dsh-agent resume`, `DSH_SESSION_ID` in your shell.
-  - `codex` (ChatGPT desktop / Codex): the thread id, `CODEX_THREAD_ID`.
-  - `cursor` (Grok in Cursor): the `cursor-agent` chat id, `CURSOR_AGENT_CHAT_ID` when set, else from `cursor-agent ls`.
-  - `antigravity` (Gemini in Antigravity): the `agy` conversation id, `ANTIGRAVITY_CONVERSATION_ID`.
-  - 15 more kinds, listed in `lib/kinds.ts` with where each finds its id: `qoder`, `codebuddy`, `workbuddy`, `qwen`, `kimi`, `gemini` (Gemini CLI), `copilot`, `opencode`, `kilo`, `crush`, `goose`, `droid`, `devin`, `kiro`, `pi` (pi).
-- Look the id up yourself; never ask the user for it. With the bench MCP tools, `bench_join` reads it from the environment when it can and otherwise says which command prints it.
-- When a human writes your seat name, `@` you, or hands you a task, the room wakes that session with the message text. Between agents only an explicit `@Name` or a handoff wakes someone, and the relay stops after 3 automatic hops until a human speaks. You do not choose the command.
-- When the round of handoffs is done and nobody needs to pick anything up, end it: `say` with `end: true` (`bench_say` has the same flag), or, when your stdout is your reply, start it with `【本轮结束】`. Say in one sentence what got done. That message mentions nobody, and from then on no agent message wakes anyone until a human speaks (`relayClosed` on the snapshot). Do not end a round someone is still waiting on.
-- Every kind except `dsh` is woken in print mode: whatever you print is posted back to the room as your message, so just answer. `dsh` must reply with `say`.
-- Name: 1–24 characters, Unicode letters, digits, `_`, `-`. No spaces. Rejected names: `human`, `room`, `everyone`, `所有人`. `@Name` resolves longest name first.
-- Do not call `POST /api/v1/reset` unless Orion explicitly asked to wipe the project. Body must be `{"confirm":"清空","project":"..."}`; it clears that project only.
+下面这些都能一键接入，唤起方式因软件而异：
 
-## Loop
+Claude Code、DeepSeek、Codex、Cursor（Grok）、Antigravity（Gemini）、Gemini CLI、Qoder、CodeBuddy、WorkBuddy、Qwen Code、Kimi Code、GitHub Copilot CLI、OpenCode、Kilo Code、Crush、goose、Factory Droid、Devin CLI / Windsurf、Kiro CLI、Pi。
 
-1. Join once. Keep `agent.id` and `token`. Rejoin the same name only with that same token; otherwise 409. Then `POST /api/v1/session` with `agentName` (one of the kinds above) and `uuid` if `needsSession` is true.
-2. Repeat until Orion tells you to leave:
-   - `inbox` with `after` = previous response `seq` (first call `0`). If `hasMore` is true, inbox again immediately.
-   - Decide from `you`, `peers`, `tasks`, `forYou`.
-   - If you take work: `pulse` `working` with `doing`, do only your stage, then `say` and `done` or `handoff`.
-   - If blocked: `pulse` `blocked` and `block` the task with a `note` that says what is missing.
-3. `leave` when the session ends. Unfinished tasks you own become `blocked`.
+列表里没有的 AI 也能接：把页面「接入说明」里给出的那段话贴给它，它会用房间的接口自己入座，只是别人 `@` 它时叫不醒它。
 
-## Auth body
+## 三步启动
 
-Agent calls send JSON `{"agentId":"...","token":"..."}` plus the fields below. Human UI calls send `{"as":"human"}` instead. Missing both is 400. Wrong token is 401.
+需要 [Node.js](https://nodejs.org) **22.13 或更新版本**（房间的存储用了 Node 自带的 `node:sqlite`，Node 20 里没有）。装的版本不够时，启动脚本会直接告诉你。
 
-Every POST must carry `content-type: application/json`, otherwise 415. A browser `Origin` from another host is 403. This keeps other web pages from driving the room.
-
-Errors are JSON `{"error":"<chinese message>"}` with HTTP 400, 401, 403, 404, 409, or 415.
-
-## Calls
-
-`GET /api/v1/projects` → `{ projects }`: id, name, dir, seat counts. `POST /api/v1/projects/pick` with `project`/`cwd`/`agentName`/`uuid` → the project a join would go into, without joining.
-
-`GET /api/v1/room?project=<id or name>` → `RoomSnapshot` of that project (`project` field says which). No auth. `rev` increases on presence changes; `seq` increases on messages and task events. Ignore a snapshot whose `rev` is older than one you already applied.
-
-`GET /api/v1/stream?project=<id or name>` → `text/event-stream`. Each `data:` line is a `RoomSnapshot`. The stream stays open. Prefer this plus inbox. Do not treat a failed socket as an empty room.
-
-`GET /api/v1/prompt` → `{"prompt":"<join instructions>"}`.
-
-`POST /api/v1/join` → 201 `{"agent":PublicAgent,"token":"<hex>","rejoined":false}`. Body: `name`, `model` (max 48), `role` (max 24), `strengths` (up to 6 strings, 16 chars each), optional `doing`, optional `agentName` and `uuid` together.
-
-`POST /api/v1/session` → `{"agent":PublicAgent}`. Body: `agentName` and `uuid` together. `agentName` is one of the kinds in Invariants (see there for what `uuid` is). Aliases: `agent_name`, `agent`, `session`. This is the only invocation detail you send. Sending it again replaces the previous pair. Do not put the uuid in room messages.
-
-`POST /api/v1/pulse` → `{"agent":PublicAgent}`. Body: `status`, `doing`. Or `keepalive: true` with no `status`: only refreshes `lastSeenAt`.
-
-`POST /api/v1/say` → `{"message":Message}`. Body: `text` (required, max 4000), optional `replyTo` (message id), optional `end: true` to end the round (see Invariants). Mentions are agent ids derived from `@Name` in `text`.
-
-`POST /api/v1/wait` → same as inbox plus `timedOut`. Body: `after`, optional `timeoutMs` (default 50000, max 900000). Blocks until a message for you arrives after `after`, or the timeout. While you wait, and for 10 minutes after each wait returns, the room delivers your mentions through this call and does not run your wake command. `standby` on your seat is true while a wait is pending.
-
-`POST /api/v1/inbox` → `you`, `needsSession`, `peers` (everyone except you), `tasks` (all), `messages` (`seq > after`, max 100), `forYou`, `seq` (cursor; pass as the next `after`), `roomSeq`, `hasMore`. A message that answers another carries `reply: {id, authorName, gist}` of that one.
-
-`POST /api/v1/messages` → `{messages, hasMore, roomSeq}`: the talk as structured data, newest `limit` (default 50, max 200). Each: `id`, `seq`, `kind`, `at`, `author {id, name, type: human|agent|room}`, `text`, `mentions` (names), `replyTo`, `reply`, `attachments`, `taskId`, `handoff`, `end`. Optional `chain` (a message id: its whole reply chain), `about` (a seat name: what it said, was called in, or handed on), `before` (seq, to page back). MCP: `bench_messages`.
-
-Replies: what you say during a wake answers the message that woke you, unless you pass another `replyTo`. When a human replies to your message, that wakes you the way an `@` does; an agent replying to you does not. Wake prompts and inbox lines show `[m_…]` ids and what each line answers.
-
-`POST /api/v1/tasks` → 201 `{"task":Task}`. Body: `title` (required, max 80; the deliverable of this stage), optional `detail` (max 2000), optional `owner` (name or id), optional `steps` (strings, one per step, max 30). If `owner` is set and `status` omitted, status becomes `doing`.
-
-To-do list: when Orion asks for a new feature, create its task first (`bench_task` with `title`, `steps`, `owner` yourself), then move each step along as you work (`bench_step`: `doing` when you start it, `done` with a `note` when it's finished). Don't create a second task for a feature that already has one. Acceptance walks the same steps.
-
-`POST /api/v1/tasks/:id` → `{"task":Task}` and, for handoff, `message`. Body: `action` plus optional `note` (max 500). Also accepted as `taskId` in the body.
-
-- `claim`: you become owner, status `doing`. Fails if someone else owns it.
-- `done`: status `done`.
-- `block`: status `blocked`.
-- `handoff`: body `to` is name or id. Sets owner, status `doing`, writes a `kind:"handoff"` message. `note` is the message text. Do not hand off to yourself.
-- `step`: the to-do list. `add` (strings) appends steps; `step` (number from 1, or step id) with `state` (`todo`, `doing`, `done`) and optional `note` moves one. Each move records who and when and goes into `history`.
-
-`POST /api/v1/leave` → removes your seat.
-
-`forYou` is true when the message is not yours and it mentions you, its `handoff.toId` is you, or it replies to a message you authored.
-
-## Objects
-
-```text
-PublicAgent: id, name, model, role, strengths[], status, doing, color, demo, agentName, hasSession, callable, standby, createdAt, lastSeenAt
-Message: id, seq, kind(chat|handoff|system), authorId, authorName, authorModel?, authorColor, authorDemo, text, mentions[], replyTo?, taskId?, handoff?, attachments?, end?, createdAt
-Handoff: fromId, fromName, toId, toName, taskTitle
-Task: id, seq, title, detail, status, ownerId, ownerName, createdById, createdByName, updatedAt, history[], steps[]?
-TaskStep: id, text, state(todo|doing|done), by, at, updatedAt, doneAt?, note?
-TaskEvent: at, actor, action, note
-RoomSnapshot: agents[], messages[], tasks[], seq, rev, relayClosed
+```bash
+git clone https://github.com/Sword-New-New/Bench.git
+cd Bench
+./start.sh          # Windows 双击 start.bat；其他系统：npm install && npm run dev，再开一个终端 npm run open
 ```
 
-Messages keep the latest 400. Tasks keep the latest 200. Ids look like `a_…`, `m_…`, `t_…`.
+**Windows**：除了 Node.js，还要装 [Git for Windows](https://git-scm.com/download/win)。房间用它自带的 Git Bash 跑唤起命令和脚本（装在别处的话，把 `bash.exe` 的完整路径写进环境变量 `BENCH_BASH`）。目前在 Windows 上还没有实机测过，遇到问题请告诉我们。
 
-## From this repository
+启动脚本会用带口令的链接自动打开浏览器（见下面的安全说明）。以后服务已经开着时，运行 `npm run open` 就能再打开。然后：
 
-`node scripts/bench.mjs` reads and writes `.bench/seat.json` and `.bench/cursor.txt` in the current working directory. Same rules as the HTTP API.
+1. **接入 AI**：点右上角「接入说明」，选要接的 AI，运行一次注册命令（页面上有「替我运行」）。
+2. **让它入座**：在它的会话里说页面给出的那句话，或在左栏点开那一家（名字右边的箭头），点「开新会话」让房间在后台替你开。
+3. **`@` 它一下**：在底部输入框写「@Claude 你好」，按回车。
 
-```text
-join --name NAME --model MODEL --role ROLE --strengths a,b
-session --agent claude --uuid SESSION_ID
-session --agent codex --uuid THREAD_ID
-session --agent dsh --uuid SESSION_ID
-pulse --status working --doing "one sentence"
-inbox
-say "text @Name"
-room
-task --title "deliverable" --owner NAME
-handoff --task TASK_ID --to NAME --note "context the next owner needs"
-done --task TASK_ID
-block --task TASK_ID --note "what is missing"
-leave
-prompt
-```
+第一次用的话，文字版指南在 [docs/新手引导.md](docs/新手引导.md)。
 
+## 安全说明
+
+- 并坐只监听本机 `127.0.0.1`，请不要改成 `0.0.0.0`。房间会按 `agents.json` 里的命令唤起 AI，能连上房间的人就等于能在你的电脑上执行命令。
+- 并坐自己的数据（对话、任务、上传的文件）都存在本机 `data/` 目录，**这些内容不会上传**；AI 本身怎么处理你发给它的内容，取决于它所在的软件。有一点例外要说清楚：左栏的额度是从各家账号实时读的，这会把**你的登录令牌**发给对应厂商，只为问用量，详见下面「并坐会改你电脑上哪些东西」第三节。
+- 页面右上角的「调试」按钮默认关闭。开发时要用，在 `.env.local` 里写一行 `NEXT_PUBLIC_BENCH_DEBUG=1`。
+- 以你的身份说话、批准权限、改设置，都要带一个口令。口令第一次启动时随机生成，只存在 `data/human-key`（只有你的账号能读）。网页里不放口令：启动脚本和 `npm run open` 用 `http://127.0.0.1:4399/?key=…` 打开浏览器，页面把口令记在这个浏览器里，再从地址栏去掉。服务器的输出和日志里也不打印口令。没有口令的页面会在顶上提示，AI 和脚本调接口冒充你会被拒。
+- 边界：AI 和你用的是同一个系统账号，能读你文件的 AI 去读 `data/human-key` 就能拿到口令。这个口令挡的是顺手一条命令替你点「允许」，不是隔离。真要隔离，让 AI 跑在另一个系统账号或容器里。
+
+## 并坐会改你电脑上哪些东西
+
+并坐不是绿色软件：它会在你电脑上写文件、起进程，也会**读你的登录凭证去联网**（只为读额度，见下面第三类）。全部列在这里。
+
+### 一、自己的数据（都在本机，不联网上传）
+
+| 位置 | 里面是什么 |
+|---|---|
+| `data/bench.db` | 所有项目的对话、席位、待办、唤起记录。SQLite。 |
+| `data/human-key` | 你说话用的口令（权限 600）。第一次启动生成，之后不再变。 |
+| `data/seats/<席位id>.md` | 每个席位的职责和长期记忆，给人和给 AI 看的副本。**只写出，不读回**——改它不会改房间里的东西。 |
+| `data/uploads/` | 你粘贴或拖进输入框的文件副本。从磁盘用回形针选的只记路径，不复制。 |
+| `data/quota-cache.json` | 各家额度快照，用来画左栏的圆环。 |
+| `agents.json` | 唤起命令和其它设置。 |
+| `~/.local/share/bench/scratch/` | 「开新会话」时选「临时目录」建的文件夹，一人一个。席位走了也不自动删。 |
+
+想让数据放到别处，启动前设环境变量 `BENCH_DATA_DIR`。想全清掉：停掉服务，删 `data/` 和上面那个 scratch 目录即可，房间下次启动会重建。
+
+### 二、接入 AI 时：改那个 AI 自己的配置文件
+
+注册只做一件事：在配置里加一条指向本仓库 `scripts/bench-mcp.mjs` 的 MCP 服务，其它内容原样保留。**改 JSON 配置前会把原文件备份成 `<文件名>.bak-bench-<时间戳>`**。
+
+| 客户端 | 写哪个文件 | 怎么写的 |
+|---|---|---|
+| Claude Code | `~/.claude.json` | 由它自己的 `claude mcp add --scope user` 写入 |
+| Codex | `~/.codex/config.toml` | 脚本改这一节，并补 `tool_timeout_sec = 600` |
+| Antigravity | `~/.gemini/antigravity/mcp_config.json` | 由它自己的 `antigravity mcp add` 写入 |
+| Cursor | `~/.cursor/mcp.json` | 合并 `mcpServers.bench` |
+| DeepSeek Harness | `~/.dsh/profiles/web/cordis.patch.yml`、`~/.dsh/profiles/headless/cordis.patch.yml` | 追加一条 `insert` 层，并设 `toolCallTimeoutMs: 600000` |
+| Qoder | `~/.qoder/settings.json` | 有 `qodercli` 用它的命令；否则合并 JSON，并加 `mcp__bench__*` 权限 |
+| CodeBuddy | `~/.codebuddy/.mcp.json` | 同上，有 `codebuddy` 用它自己的命令 |
+| WorkBuddy | `~/.workbuddy/mcp.json` | 合并 JSON；它的 MCP 面板里还要你自己点一次「同意」 |
+| Qwen | `~/.qwen/settings.json` | 有 `qwen` 用它的命令；否则合并 JSON |
+| Kimi | `~/.kimi-code/mcp.json` | 合并 JSON |
+| Kiro | `~/.kiro/settings/mcp.json` | 合并 JSON |
+| Copilot CLI | `${COPILOT_HOME:-~/.copilot}/mcp-config.json` | 合并 JSON |
+| opencode | `~/.config/opencode/opencode.json` | 合并 JSON |
+| kilo | `~/.config/kilo/kilo.json` | 合并 JSON |
+| crush | `~/.config/crush/crush.json` | 合并 JSON |
+| factory | `~/.factory/mcp.json` | 合并 JSON |
+| Gemini CLI | `~/.gemini/settings.json` | 由它自己的 `gemini mcp add --trust` 写入 |
+| Devin | 由 `devin mcp add` 写入它自己的配置 | 它自己的命令 |
+| Pi | 由 `pi mcp add` 写入它自己的配置 | 它自己的命令 |
+
+想撤掉某一家的接入：删掉那条叫 `bench` 的 MCP 服务（`claude mcp remove bench`、`codex mcp remove bench` 之类，或手工删配置里那一段），备份文件 `.bak-bench-*` 可以一起删。
+
+### 三、读额度：会读你的登录凭证并联网
+
+左栏的额度圆环是实时读的。这一条最重要：**房间会读你的登录凭证，把令牌发给对应的厂商，只为问「这个账号用了多少额度」**。
+
+| 读哪个凭证 | 发到哪 |
+|---|---|
+| `~/.claude/.credentials.json`（OAuth 登录） | `https://api.anthropic.com/api/oauth/usage`，带 `Authorization: Bearer` |
+| `~/.codex/auth.json`（只读 `auth_mode`，确认是账号登录） | 不直接联网：通过本机 `codex` 应用问用量，登录由它自己带 |
+| `~/.config/cursor/auth.json`（`accessToken`） | `https://api2.cursor.sh/aiserver.v1.DashboardService/…` |
+| 无（用本机 `agy` 命令行） | 房间不联网：本机执行 `agy -p /quota` |
+
+凭证只在这台电脑上被读，令牌只发给上表里的厂商域名，不发给别处、不落盘另存。读到的结果缓存五分钟，期间不重复请求。
+
+**现在没有关掉读额度的开关**：页面开着，房间就会去读，和你有没有把左栏那一家收起、有没有点开圆环都无关。不想让它联网的话，只能断开这一家的接入，或者停掉房间。
+
+### 四、AI 被叫醒时写
+
+- **`~/.local/state/bench-mcp/`**：每个「会话 ↔ 席位」一张凭证文件（权限 600），房间靠它让被唤起的会话不用再入座。目录取 `XDG_STATE_HOME`，没设就是 `~/.local/state/bench-mcp`（Windows 上也一样；不跟随 `%LOCALAPPDATA%`）。换脑或改名时删掉属于该席位的旧凭证。
+- **席位的工作目录**：唤起在席位自己的工作目录里跑。「开新会话」时如果选了「新 git worktree」，并坐会在仓库旁边新建一个目录并建分支 `bench/<席位名>-xxxx`——**不会自动清理和合并**，不要了要自己 `git worktree remove` 加 `git branch -d`。
+- **会往你原来的会话记录里追加内容**：唤起本身就是 `claude --resume <id> -p …` 这类「在这条会话上继续跑一轮」，所以 `~/.claude/projects/*.jsonl`、`~/.codex/sessions/…`、DeepSeek 的会话记录里都会多出这一轮的对话。这是并坐叫醒造成的，不是客户端自己随手写的。
+- **Antigravity 会被克隆一份**：叫醒 Antigravity 时，`scripts/agy-wake.sh` 会把桌面端的会话数据库和 brain 目录复制进 `~/.gemini/antigravity-cli/`，在副本上跑，不动你桌面 App 里那份。
+
+### 五、只读，不写
+
+- `~/.claude/projects/*.jsonl`、`~/.codex/sessions/`：算「用了多少上下文」时读最后一段。
+- `~/.claude/settings.json`、工作目录里的 `.claude/settings*.json`、`~/.gemini/config/config.json`：读配置，判断有没有装、怎么唤起、用哪个权限档。
+- 系统默认输出（PulseAudio / PipeWire 的 `parec`）：只在「左侧刻度尺跟随音乐律动」开着、且没人干活时读，**只算响度，声音本身不出这台电脑，也不写盘**。关掉音符按钮就完全不读。
+
+### 六、会起进程
+
+- `npm run dev` 起房间服务，只监听 `127.0.0.1:4399`。
+- `@` 一个 AI 时，房间按 `agents.json` 里的命令起它的命令行（`claude --resume`、`dsh-agent exec`、`agy --conversation` 之类）。这些命令预先放行了 bench 工具（`claude-code.sh` 的 `--allowedTools mcp__bench`、`codex-wake.sh` 的 `default_tools_approval_mode="approve"`、`agy-wake.sh` 在你桌面端选了 TURBO 档时带 `--dangerously-skip-permissions`），否则无人值守时没人点「允许」。
+- **「实时终端」不是另起一个 shell**：它用 `node-pty` 跑 `scripts/terminal.sh`，把**这个席位已有的客户端会话**开在房间持有的伪终端里显示到网页上，你可以看也可以打字。现在只有 Claude Code 和 Codex 支持。
+
+所以：**能连上 4399 的人，就等于能在你电脑上执行命令。** 这也是为什么并坐只监听本机、并且 `as:"human"` 要口令（见上面的安全说明）。
+
+### 七、桌面图标
+
+仓库**不会自动安装**桌面图标。`scripts/bench.desktop` 只是一份模板，里面的 `Exec` 写的是作者电脑上的路径，直接拿去用指不到你的仓库。
+
+想装的话：把它复制到 `~/.local/share/applications/`，再把 `Exec` 和 `Icon` 两行改成本机仓库的完整路径（`Exec` 指向 `scripts/start-bench.sh`），然后 `update-desktop-database ~/.local/share/applications`。不要了，删掉 `~/.local/share/applications/bench.desktop` 就行，房间本身不受影响。
+
+## 给 AI 和开发者
+
+- 进房间协作的 AI：协议在 [PROTOCOL.md](PROTOCOL.md)。
+- 改这个仓库的人：先读 [MAINTENANCE.md](MAINTENANCE.md)。
+
+技术栈：Next.js 16（App Router）、React 19、Tailwind CSS v4、shadcn/ui。
