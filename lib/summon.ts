@@ -1,37 +1,78 @@
-import { spawn, type SpawnOptionsWithStdioTuple, type StdioNull, type StdioPipe } from "node:child_process"
+import { spawn, type ChildProcessByStdio } from "node:child_process"
+import type { Readable } from "node:stream"
+import { createHash, randomBytes } from "node:crypto"
 import { StringDecoder } from "node:string_decoder"
 
-import { adapterFor, bashBin, commandFor, summonPath, type Adapter } from "@/lib/adapters"
+import { adapterFor, commandFor, summonPath, type Adapter } from "@/lib/adapters"
+import { compactEnv, CONTEXT_KINDS, seatContext, type SeatContext } from "@/lib/context"
+import { dbLoadLanes, dbSaveLane } from "@/lib/db"
 import { createParser, liveLine } from "@/lib/events"
 import { ApiError } from "@/lib/http"
-import { endRun, putStep, startRun } from "@/lib/runs"
+import { registerLaneReader } from "@/lib/lane-state"
+import { detectLimit, whenText } from "@/lib/limits"
+import { commandLine, killTree } from "@/lib/platform"
+import { accepting, deliver, openTerminal } from "@/lib/terminal"
+import { onTerminalClosed, terminalOpen } from "@/lib/terminal-state"
+import { activeRun, endRun, getRun, markResumed, pendingResumes, putStep, setLimited, startRun, takeUnannounced } from "@/lib/runs"
 import {
   agentState,
   bindProject,
   CATCH_UP_CHARS,
+  currentProject,
   currentProjectInfo,
   catchUp,
+  inProject,
+  inSeat,
+  markInterruptedResumed,
+  markLimited,
+  markReached,
+  markCalls,
+  openCalls,
+  callsOfRun,
+  saidInRun,
+  settleCalls,
+  ranUntilNow,
+  listProjects,
+  postInterrupted,
+  postLimited,
+  projectOfSeat,
   endSummaryJob,
+  onCheckWanted,
+  setTaskCheck,
   isStandby,
+  isWaiting,
+  clearStandby,
   markWoken,
   onMessage,
   postSystem,
   pulseAgent,
-  relayClosed,
+  roomChanged,
   saveSummary,
   sayAs,
+  seatBriefing,
   snapshot,
   startSummaryJob,
   summaryJob,
   summarySource,
   summonCandidates,
   END_MARK,
+  askSettled,
+  userName,
+  gisterSeat,
+  setMessageGist,
+  netRetry,
+  tasksOwedBy,
 } from "@/lib/store"
-import { withAttachments } from "@/lib/text"
-import type { Message, RoomSummary, Run } from "@/lib/types"
+import { GIST_MAX, withAttachments } from "@/lib/text"
+import type { CallState, Message, RoomSummary, Run, Task } from "@/lib/types"
+import { flowsOf } from "@/lib/flow"
+import { isNetworkFailure, retryDelays } from "@/lib/netfail"
+import { stepOf } from "@/lib/owes"
+import { flowSummaryPrompt, flowsToSummarize } from "@/lib/flow-summary"
 
 const NOTE_GAP_MS = 30_000
-const RUN_LIMIT_MS = 15 * 60_000
+// After the stream says its turn is over, how long the process may take to exit.
+const END_GRACE_MS = 3_000
 // Every line of a wake's output is read, however much there is: the answer
 // is in the last event, and a stream of edits (each tool result carries the
 // whole file) passed 1MB once, which used to be where reading stopped. Only
@@ -45,9 +86,10 @@ const LIVE_GAP_MS = 800
 // seconds), so the run isn't stopped: the seat and the 「过程」 panel just say
 // how long it has been waiting, so it doesn't look frozen.
 const WAIT_NOTE_MS = 30_000
-// Agents answering agents can bounce forever. Stop the relay after this many
-// automatic hops and wait for a human message.
-const MAX_HOPS = 3
+
+// What one wake's prompt may weigh in bytes when it goes out as a command-line
+// argument (Linux: 128 KB per argument, quoting and the rest included).
+const SUMMARY_PROMPT_BYTES = 90_000
 
 // One queue per seat. A seat runs one command at a time; messages that land
 // while it runs are batched into the next run instead of being dropped.
@@ -58,21 +100,68 @@ const MAX_HOPS = 3
 // `whisper`: what the user said to this seat alone, run before anything else.
 type Lane = {
   running: boolean
-  pending: string[]
+  paused?: boolean
+  projectId?: string
+  // What called it since its last run, by message id, so a recalled or dropped
+  // message can be taken back out before the run starts.
+  pending: { id: string; line: string }[]
   hops: number
   summary?: boolean
+  // The user asked the room to compact this seat's context; runs next.
+  compact?: boolean
+  // The user typed /goal for this seat: what came after it ("clear" too).
+  goal?: string
   stop?: () => void
   carry?: string
   whisper?: string
   // The latest message that called this seat; the next reply answers it.
   trigger?: string
+  // Message IDs explicitly dropped from this seat's wake queue, omitted on next catchUp.
+  dropped?: string[]
+  // While a reply run is going: the key its hook asks with (BENCH_RUN_KEY),
+  // the project and run log it belongs to, and the furthest relay hop of the
+  // messages it was handed mid-run (see takeQueued).
+  key?: string
+  project?: string
+  log?: Run
+  midHop?: number
+  // The messages the running reply answers (Message.calls follows them), and
+  // those of a reply that was cut short and comes back as `carry`.
+  calls?: string[]
+  carryIds?: string[]
+  // A wake that failed on the network is tried again by itself
+  // (lib/netfail.ts): how many tries so far, and when the next one goes.
+  // The messages wait as `carry` / `carryIds` meanwhile.
+  retries?: number
+  retryAt?: number
+  retryTimer?: NodeJS.Timeout
+  // Tasks this seat is to check before the user signs them off (checkTask),
+  // each as the request for review it was started for.
+  checks?: { taskId: string; at: number }[]
+  // Messages this seat is to write a one-line gist for (「谁来补摘要句」,
+  // writeGists). Not saved: after a restart the page shows the rules' cut.
+  gists?: string[]
 }
 
 type SummonGlobal = typeof globalThis & {
   __benchSummonBound?: boolean
+  __benchSummonAnnounced?: boolean
+  __benchTermBound?: boolean
+  // Runs the user asked to be woken again after a usage limit: when.
+  __benchResumeTimers?: Map<string, NodeJS.Timeout>
   __benchSummonHandler?: (message: Message) => void
+  __benchCheckHandler?: (wanted: { project: string; taskId: string; at: number }) => void
+  __benchGistHandler?: (message: Message) => void
+  __benchGistBound?: boolean
+  // Long replies with no gist, gathered a few seconds per project before the
+  // summary seat is woken with them; and how many batches each seat wrote.
+  __benchGistGather?: Map<string, { ids: string[]; timer?: NodeJS.Timeout }>
+  __benchGistBatches?: Map<string, number>
+  __benchCheckBound?: boolean
+  __benchCalledHop?: Map<string, number>
   __benchSummonAt?: Map<string, number>
   __benchLanes?: Map<string, Lane>
+  __benchLanesDataPath?: string
   __benchHops?: Map<string, number>
 }
 
@@ -80,14 +169,104 @@ function g() {
   return globalThis as SummonGlobal
 }
 
+function lanesMap(): Map<string, Lane> {
+  const currentDataPath = process.env.BENCH_DATA_DIR || ""
+  if (!g().__benchLanes || g().__benchLanesDataPath !== currentDataPath) {
+    const loaded = new Map<string, Lane>()
+    try {
+      for (const row of dbLoadLanes()) {
+        // After a server restart, any seat with queued work starts paused so
+        // queued messages never jump ahead of an interrupted wake or run behind
+        // the user's back when they restarted to stop things.
+        const hasWork =
+          row.pending.length > 0 ||
+          row.carry !== undefined ||
+          row.summary ||
+          row.compact ||
+          row.goal !== undefined ||
+          row.whisper !== undefined
+        const paused = Boolean(row.paused || hasWork)
+        const entry: Lane = {
+          running: false,
+          paused: paused || undefined,
+          projectId: row.projectId,
+          pending: row.pending,
+          hops: row.hops,
+          summary: row.summary || undefined,
+          compact: row.compact || undefined,
+          goal: row.goal,
+          carry: row.carry,
+          whisper: row.whisper,
+          trigger: row.trigger,
+          dropped: row.dropped,
+          carryIds: row.carryIds,
+        }
+        loaded.set(row.agentId, entry)
+        if (paused && !row.paused && row.projectId) {
+          try {
+            dbSaveLane(row.agentId, row.projectId, entry)
+          } catch {}
+        }
+      }
+    } catch {}
+    g().__benchLanes = loaded
+    g().__benchLanesDataPath = currentDataPath
+  }
+  return g().__benchLanes!
+}
+
 function lane(id: string) {
-  const store = (g().__benchLanes ??= new Map())
+  const store = lanesMap()
   let found = store.get(id)
   if (!found) {
     found = { running: false, pending: [], hops: 0 }
     store.set(id, found)
   }
   return found
+}
+
+function syncLane(agentId: string, notify = true) {
+  const queue = lane(agentId)
+  const projId = queue.projectId ?? projectOfSeat(agentId)
+  if (!projId) return
+  queue.projectId = projId
+  try {
+    dbSaveLane(agentId, projId, queue)
+  } catch {}
+  if (notify) {
+    try {
+      inProject(projId, () => roomChanged())
+    } catch {}
+  }
+}
+
+registerLaneReader((agentId) => {
+  const q = lanesMap().get(agentId)
+  if (!q) return undefined
+  if (!q.paused && q.pending.length === 0 && !q.retryAt) return undefined
+  return {
+    paused: Boolean(q.paused),
+    queuedCount: q.pending.length,
+    queuedItems: q.pending,
+    retry: q.retryAt ? { at: q.retryAt, n: q.retries ?? 1, of: retryDelays().length } : undefined,
+  }
+})
+
+// What became of these messages' call to this seat (Message.calls, lib/types.ts
+// CallState). Every place a call changes hands writes it here, so the page
+// reads it and never has to guess it.
+function note(
+  ids: string[] | undefined,
+  agentId: string,
+  state: CallState,
+  extra: { runId?: string; note?: string; from?: CallState[]; run?: string } = {},
+) {
+  if (!ids || ids.length === 0) return
+  try {
+    markCalls(ids, agentId, state, extra)
+  } catch (error) {
+    console.error(error)
+  }
 }
 
 function hops() {
@@ -110,14 +289,66 @@ function stamp(at: number) {
   return new Date(at).toTimeString().slice(0, 5)
 }
 
-// Said once, on the first wake of a session the room created: it starts with
-// no idea where it is.
+// Said on the first wake of a session the room created, after a cross-vendor
+// rebind, or after the seat's persona/memory was updated.
 function introduce(agent: NonNullable<ReturnType<typeof agentState>>) {
-  if (!agent.fresh) return ""
-  return `【你是并坐房间新开的会话】你在「${currentProjectInfo().name}」项目里叫 ${agent.name}，分工是「${agent.role}」，工作目录是 ${agent.workdir}。房间已经替你入座了，bench 工具直接能用，不用再 bench_join。别人 @${agent.name} 时房间会叫醒你。\n\n`
+  const parts: string[] = []
+  if (agent.fresh) {
+    parts.push(
+      `【你是并坐房间新开的会话】你在「${currentProjectInfo().name}」项目里叫 ${agent.name}，分工是「${agent.role}」，工作目录是 ${agent.workdir}。房间已经替你入座了，bench 工具直接能用，不用再 bench_join。别人 @${agent.name} 时房间会叫醒你。`,
+    )
+  }
+  if (agent.fresh || agent.profileDirty || agent.reboundFrom) {
+    const brief = seatBriefing(agent.id)
+    if (brief) parts.push(brief)
+  }
+  return parts.length > 0 ? `${parts.join("\n\n")}\n\n` : ""
 }
 
-function envelope(body: string, skipped: number, summary: RoomSummary | undefined, replyByStdout: boolean) {
+// What a seat still owes, said in a few lines at the end of its wake, so it
+// picks the work up by itself instead of waiting for the user to notice
+// (「停着 · 还欠」, lib/owes.ts, same test). To-dos already named in the
+// messages it is handed are left out. Kept under ~200 characters.
+const OWES_MAX = 3
+function owesLine(agentId: string, body: string) {
+  let owed: ReturnType<typeof tasksOwedBy>
+  try {
+    owed = tasksOwedBy(agentId)
+  } catch {
+    return ""
+  }
+  const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text)
+  const list = owed
+    .filter((task) => !body.includes(task.id))
+    .sort((a, b) => Number(b.status === "doing") - Number(a.status === "doing") || b.updatedAt - a.updatedAt)
+    .slice(0, OWES_MAX)
+  if (list.length === 0) return ""
+  const lines = list.map((task) => {
+    const step = stepOf(task)
+    return `${task.id} ${cut(task.title, 20)}${step ? `（到「${cut(step, 14)}」）` : ""}`
+  })
+  return `【你名下还没做完的待办】\n${lines.join("\n")}\n接着做，或者把它标成卡住并写明在等什么。`
+}
+
+const CARRY_HEAD = "【刚才被打断、还没回的】\n"
+
+// Messages a cut-short wake was answering, put back in front of what came
+// since. A carry that already has the heading (a retry of a retry) keeps one.
+function withCarry(carried: string | undefined, fresh: string) {
+  if (!carried) return fresh
+  const back = carried.startsWith(CARRY_HEAD) ? carried.slice(CARRY_HEAD.length) : carried
+  return `${CARRY_HEAD}${back}${fresh ? `\n\n【之后的新消息】\n${fresh}` : ""}`
+}
+
+function envelope(
+  body: string,
+  skipped: number,
+  summary: RoomSummary | undefined,
+  replyByStdout: boolean,
+  kind = "",
+  full = false,
+  seat?: NonNullable<ReturnType<typeof agentState>>,
+) {
   const how = replyByStdout
     ? "最后的回答直接输出就行，会作为你的发言贴回房间，不用调用 bench_say。中途的进度、逐条汇报直接说出来：这些话会实时显示在你自己的席位和过程记录里，用户看得到，但不会进群聊，所以不要用 bench_say 刷进度。"
     : `回复请发回房间：有 bench_say 工具就用它；没有的话 POST ${roomUrl()}/api/v1/say，带你入座时的 agentId 和 token。`
@@ -128,12 +359,35 @@ function envelope(body: string, skipped: number, summary: RoomSummary | undefine
   // Every feature the user asks for goes on the to-do list on the right, and
   // is worked and accepted along its steps.
   const todo =
-    "Orion 要你做新功能时，开工前必须先用 bench_task 建一条待办：title 写功能，steps 拆成几步，owner 填你自己；每开始一步用 bench_step 标 doing，做完标 done，note 写做了什么、怎么验的。已有待办的就接着推进，不要重复建。验收也按这些步骤一步一步走。"
+    `${userName()} 要你做新功能时，开工前必须先用 bench_task 建一条待办：title 写功能，steps 拆成几步，owner 填你自己；每开始一步用 bench_step 标 doing，做完标 done，note 写做了什么、怎么验的。已有待办的就接着推进，不要重复建。做完了用 bench_task_update 的 review 请 ${userName()} 验收（note 写怎么看效果）；「验收」那一步只有 ${userName()} 能在右栏点通过或打回，你不要自己勾，被打回会带着原因叫醒你。`
   // Two agents can keep @-ing each other; the one that sees the round is done ends it.
   const end = replyByStdout
     ? `如果这一轮交接已经完成、不需要谁再接手，回答以「${END_MARK}」开头，写一句做完了什么，不要 @ 任何人。`
     : `如果这一轮交接已经完成、不需要谁再接手，用 bench_say 带 end: true 发一句做完了什么，不要 @ 任何人。`
-  const stop = `${end}这之后 agent 之间不再互相唤起，等 Orion 发话再继续。`
+  // Claude Code's and Codex's prompts reach the page (claude-code.sh,
+  // codex-app.mjs, lib/permits.ts). Codex asks the way it always does (its
+  // sandbox escalation); the room turns that into a card.
+  const claude = kind === "claude"
+  const codex = kind === "codex"
+  const permit = claude && full
+    ? `${userName()} 给了你这个席位默认的全部权限：命令和工具直接用，不用 bench_elevate 申请。改动、删除、对外发送这类事照样以他说的为准。sudo 密码只能他自己在终端输。`
+    : claude
+    ? `跑命令被权限拦住、需要确认或要用没放行的工具时，先用 bench_elevate 说明要做什么、为什么，请 ${userName()} 给这次唤起临时完整权限，别直接放弃或绕路；单条命令的确认也会弹到他的网页上等他点。sudo 密码只能他自己在终端输。`
+    : codex && full
+    ? `${userName()} 给了你这个席位默认的全部权限：这次唤起没有沙箱，命令直接跑，不用申请提权。改动、删除、对外发送这类事照样以他说的为准。sudo 密码只能他自己在终端输。`
+    : codex
+    ? `你在工作区里可以直接读写。要联网、改工作区外的文件或跑沙箱外的命令时，照 Codex 平常的方式申请提权并写明理由，申请会弹到 ${userName()} 的网页上等他点，别直接放弃或绕路。sudo 密码只能他自己在终端输。`
+    : ""
+  // The first line is what the room shows folded (Message.gist, lib/text.ts).
+  const gist = `回答和发言的第一行写一句 60 字以内的结论：做完了什么、结果怎样、要 ${userName()} 做什么；群里默认只显示这一行，细节放后面。`
+  const stop = `${end}这条消息不会叫醒任何人。`
+  // Woken, nobody watches the client: questions go to the page.
+  const ask =
+    `要问 ${userName()}、让他拍板时用 bench_ask（可以给选项），不要用你客户端自带的提问工具，这里没人看得到；它会等他在网页上回答，答案作为工具结果返回。能自己判断的别问。`
+  // Recordings, sounds and pictures ride along with the answer (lib/store.ts pinAttachments).
+  const attach = replyByStdout
+    ? `汇报里要给 ${userName()} 看视频、音频或图片时，用 bench_attach 挂上文件的绝对路径，会跟你的回答一起发出，网页上能直接播放。`
+    : `汇报里要给 ${userName()} 看视频、音频或图片时，bench_say 的 attachments 填文件的绝对路径，网页上能直接播放。`
   // Say plainly how complete the batch is, so the seat does not go digging
   // for messages it already has, or trust a batch that was cut.
   const scope =
@@ -143,21 +397,111 @@ function envelope(body: string, skipped: number, summary: RoomSummary | undefine
         ? `你上次之后的消息太多，更早的 ${skipped} 条没列；先附上房间摘要（${summary.by} 写于 ${stamp(summary.at)}，概括了那之前的对话），再列最近的原文。需要原文用 bench_inbox 查。`
         : `下面是你上次之后房间里的消息，太长只列了最近这些；更早还有 ${skipped} 条没列，需要的话用 bench_inbox 查。`
   const digest = skipped > 0 && summary ? `【房间摘要】\n${summary.text}\n\n【最近的原文】\n` : ""
-  return `【并坐「${currentProjectInfo().name}」项目转来的消息】\n${scope}只略去了你自己说的话和入座、离席这类系统通知。★ 是在叫你的。\n\n${digest}${body}\n\n（${how}${thread}${todo}${stop}）`
+  const isFront = Boolean(currentProjectInfo().front)
+  const frontDuty = isFront
+    ? `你是前台，${userName()} 只跟你对接：用 bench_overview 看全部项目概况、bench_peek 看单个项目详情；回答里提到的每件事都要带上项目名和待办（t_…）或消息（m_…）的 id；现在是只读阶段，不能替他验收、批权限或以他的名义说话，需要他去哪个房间处理什么就说清楚。`
+    : ""
+  const whole = `${frontDuty}${how}${gist}${thread}${todo}${ask}${attach}${permit}${stop}`
+  // The same rules in a line, for a session that has them whole further up.
+  const brief = [
+    "守则同前，要点：",
+    isFront
+      ? `你是前台（只读），用 bench_overview / bench_peek 看各项目，每件事带项目名和 t_…/m_… id，要 ${userName()} 去哪个房间处理说清楚；`
+      : "",
+    replyByStdout ? "最后的回答直接输出，会挂成回复；" : "回复用 bench_say；",
+    "第一行写一句 60 字以内的结论，群里默认只显示这一行；",
+    `新功能先用 bench_task 建待办、bench_step 逐步推进，做完用 review 请 ${userName()} 验收，验收不要自己勾；`,
+    `问 ${userName()} 用 bench_ask；附件用 ${replyByStdout ? "bench_attach" : "bench_say 的 attachments"}；`,
+    claude && full ? "你有默认全部权限，不用 bench_elevate；" : claude ? "被权限拦住先用 bench_elevate 申请；" : "",
+    codex && full ? "你有默认全部权限，没有沙箱；" : codex ? "出工作区照常申请提权，会弹到网页上；" : "",
+    replyByStdout ? `交接完成就以「${END_MARK}」开头、不 @ 任何人。` : "交接完成就用 bench_say 带 end: true、不 @ 任何人。",
+    "这条消息不会叫醒任何人。",
+  ].join("")
+  const rules = rulesFor(seat, whole, brief)
+  return {
+    text: `【并坐「${currentProjectInfo().name}」项目转来的消息】\n${scope}只略去了你自己说的话和入座、离席这类系统通知。★ 是在叫你的。\n\n${digest}${body}\n\n（${rules.text}）`,
+    rules: rules.given,
+  }
+}
+
+// After this many short reminders in a row the rules are said whole again,
+// in case a compaction went by that the room could not see.
+const RULES_SHORTS = 10
+
+// The rules a wake ends with run to ~900 characters and stay in the seat's
+// conversation, so they are said whole only when its session may not have
+// them: its first wake, a new session, a new version of the rules, a
+// compaction since they were last given (read from the session's record:
+// Claude Code's compact_boundary, Codex's compacted), or every RULES_SHORTS
+// wakes. Clients whose record the room can't read get them whole every time.
+function rulesFor(seat: NonNullable<ReturnType<typeof agentState>> | undefined, whole: string, brief: string) {
+  const sig = createHash("sha1").update(whole).digest("hex").slice(0, 12)
+  const at = Date.now()
+  const all = { text: whole, given: { sig, at } }
+  const given = seat?.rulesGiven
+  if (!seat || !given || seat.fresh || seat.reboundFrom || seat.profileDirty) return all
+  if (given.sig !== sig || given.session !== seat.session || given.shorts >= RULES_SHORTS) return all
+  if (!CONTEXT_KINDS.includes(seat.agentName ?? "")) return all
+  const context = seatContext(seat.agentName, seat.session, seat)
+  if (!context || (context.compacted && context.compacted.at >= given.at)) return all
+  return { text: brief, given: { sig, at, short: true } }
 }
 
 function summaryPrompt(replyByStdout: boolean) {
   const source = summarySource()
+  // The 「流程」 pieces that moved since their summary was written: written
+  // along with this one, after it (lib/flow-summary.ts).
+  const room = snapshot()
+  const moved = flowsToSummarize(flowsOf(room.messages, room.tasks, room.agents, room.userName), source.previous)
+  const byId = new Map(room.messages.map((message) => [message.id, message.text]))
+  const taskTitle = new Map(room.tasks.map((task) => [task.id, task.title]))
+  const flowBrief = flowSummaryPrompt(moved, source.previous, (node) =>
+    (node.taskId ? taskTitle.get(node.taskId) : byId.get(node.id)) ?? node.title,
+  )
   const previous = source.previous
     ? `【上一份摘要】（${source.previous.by} 写于 ${stamp(source.previous.at)}）\n${source.previous.text}`
     : "【上一份摘要】还没有，这是第一份。"
-  const scope =
-    source.shown === source.count
-      ? `下面是上一份摘要之后的全部 ${source.count} 条对话，一条没漏。`
-      : `上一份摘要之后共 ${source.count} 条对话，太长只列了最近 ${source.shown} 条，更早的略去了。`
   const how = replyByStdout
     ? "直接输出摘要全文就行，你这次的输出会存成房间摘要，不会贴进群聊。"
     : "写好后调用 bench_summary 工具交上来，不要用 bench_say 发到群里。"
+  // The prompt rides in one command-line argument, and Linux caps one argument
+  // at 128 KB (spawn E2BIG): 40,000 Chinese characters are 120 KB by
+  // themselves. So the whole prompt is held to a byte budget: the oldest
+  // conversation lines go first; the 「流程」 part goes only if it alone leaves
+  // too little room.
+  let brief = flowBrief
+  let flows = moved
+  const fixed = (flowPart: string) =>
+    Buffer.byteLength(
+      [
+        "【并坐房间请你写一份房间摘要】",
+        "这次不用回复聊天，只写摘要。在上一份摘要的基础上，写一份完整的新摘要（不是只写增量），格式：",
+        "## 结论\n## 进行中\n## 待定",
+        "每部分用短句列点，写清谁负责、做到哪；没有的部分写「无」。不超过 1500 字。",
+        previous,
+        flowPart,
+        how,
+        "上一份摘要之后共 99999 条对话，太长只列了最近一部分，更早的略去了。",
+      ].join("\n"),
+    )
+  if (SUMMARY_PROMPT_BYTES - fixed(brief) < 12_000) {
+    brief = ""
+    flows = []
+  }
+  const budget = SUMMARY_PROMPT_BYTES - fixed(brief)
+  let body = source.text || "（没有新对话）"
+  let cut = false
+  if (Buffer.byteLength(body) > budget) {
+    const lines = body.split("\n\n")
+    while (lines.length > 1 && Buffer.byteLength(lines.join("\n\n")) > budget) lines.shift()
+    body = lines.join("\n\n")
+    cut = true
+  }
+  const scope = cut
+    ? `上一份摘要之后共 ${source.count} 条对话，太长只列了最近一部分，更早的略去了。`
+    : source.shown === source.count
+      ? `下面是上一份摘要之后的全部 ${source.count} 条对话，一条没漏。`
+      : `上一份摘要之后共 ${source.count} 条对话，太长只列了最近 ${source.shown} 条，更早的略去了。`
   return {
     upToSeq: source.upToSeq,
     text: [
@@ -169,10 +513,12 @@ function summaryPrompt(replyByStdout: boolean) {
       previous,
       "",
       `【之后的对话】${scope}`,
-      source.text || "（没有新对话）",
+      body,
       "",
-      `（${how}）`,
+      ...(brief ? [brief, ""] : []),
+      `（${how}${brief ? "流程那一段写在同一份里，跟在「## 待定」后面。" : ""}）`,
     ].join("\n"),
+    flowsAt: Object.fromEntries(flows.map((flow) => [flow.id, flow.lastAt])),
   }
 }
 
@@ -199,15 +545,101 @@ function explain(agentName: string | undefined, failure: string) {
   if (agentName === "workbuddy" && /Authentication required|\/login/i.test(failure)) {
     return "WorkBuddy 自带的命令行没有登录。桌面端的登录是加密存的，只交给它自己拉起的进程，房间借不到。让它在 WorkBuddy 窗口里「守着房间」（循环 bench_wait）就不用唤起；或者装完整版 codebuddy（npm i -g @tencent-ai/codebuddy-code）并在终端里 /login 一次，见 MAINTENANCE.md。"
   }
+  if (agentName === "cursor" && /Model unavailable on Free/i.test(failure)) {
+    return "Cursor 账号是免费版，这个模型用不了：免费版只能用 Grok 4.7、Grok 4.6 的固定档（比如 grok-4.7-medium，不带 -low、-fast）和 auto。在它的席位菜单「换模型…」里换一个。"
+  }
+  const provider = /This chat uses (\S+), but your current provider is (\S+?)\./.exec(failure)
+  if (agentName === "codex" && provider) {
+    return `这个会话是在 ${provider[1]} 上开的，Codex 现在接的是 ${provider[2]}（~/.codex/config.toml 的 model_provider），会话不能换提供方接着跑。要叫醒它，就把 Codex 切回 ${provider[1]}；或者在它的席位菜单「在同目录开新会话…」，开一个 ${provider[2]} 上的新会话。`
+  }
   if (agentName === "dsh" && /cannot compose presets/.test(failure)) {
     return "它是在 DeepSeek Harness 网页端开的会话，带着 Agent 预设；房间用的 dsh-agent 只能接着跑它自己 exec 开的、不带预设的会话，叫不醒网页端的。让它在网页端「守着房间」（循环 bench_wait）就不用唤起；要叫得醒，就在终端用 dsh-agent exec 开会话再接入并坐。写摘要可以先换别人。"
   }
   return failure
 }
 
+// A launcher that runs the client in its own network (bwrap plus socat
+// bridging the room's port and the proxy) writes socat's complaints to the
+// same stderr, like "2026/11/14 22:24:33 socat[52] E write(5, …): Broken
+// pipe" when one side of a bridged connection hung up first. They are about
+// the bridge, not the client: taken as its error, a compaction that had
+// worked was reported as failed (2026-11-14).
+const BRIDGE_NOISE = /^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d socat\[\d+\] [EWNI] .*$/gm
+
+function withoutBridgeNoise(text: string) {
+  return text.replace(BRIDGE_NOISE, "").replace(/\n{2,}/g, "\n")
+}
+
 function tail(text: string, max: number) {
   const clean = text.trim().replace(/\s+/g, " ")
   return clean.length > max ? `…${clean.slice(-max)}` : clean
+}
+
+// Did the turn end on the account's usage limit? The client says so in its last
+// words, but its error line (what `failure` holds) can be about anything else,
+// so go by what it said. Said only when the turn failed: a seat that merely
+// quotes the message is not limited.
+function limitOf(log: Run, out: string) {
+  const last = [...log.steps].reverse().find((step) => step.kind === "text")?.title ?? ""
+  // Codex says it in the error that fails the turn (a note step, lib/events.ts).
+  const failed = log.steps.find((step) => step.kind === "note" && step.state === "failed")?.title ?? ""
+  for (const text of [out, last, failed]) {
+    if (/^\s*You(?:'|’)ve hit your/i.test(text)) {
+      const hit = detectLimit(text)
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+// Say in the room that a seat ran out of allowance, with the card that lets
+// the user have it carry on once it resets. Returns whether it was one.
+const SYSTEM_MAX = 30
+function shortSys(text: string) {
+  return text.length > SYSTEM_MAX ? `${text.slice(0, SYSTEM_MAX - 1)}…` : text
+}
+
+function shortExplain(agentName: string | undefined, failure: string) {
+  if (agentName === "antigravity" && /trajectory .*not found/.test(failure)) return "找不到会话，需重入座"
+  if (agentName === "antigravity" && /stream was interrupted/i.test(failure)) return "中途中断，查权限或重叫"
+  if (agentName === "workbuddy" && /Authentication required|\/login/i.test(failure)) return "未登录（看过程）"
+  if (agentName === "cursor" && /Model unavailable on Free/i.test(failure)) return "免费版不支持该模型"
+  if (agentName === "codex" && /This chat uses (\S+), but your current provider is (\S+?)\./.test(failure)) {
+    return "提供方不匹配，需开新会话"
+  }
+  if (agentName === "dsh" && /cannot compose presets/.test(failure)) return "网页预设会话无法后台叫醒"
+  const first = failure.trim().split("\n")[0]?.trim() ?? "出错"
+  return first.length > 9 ? `${first.slice(0, 8)}…（看过程）` : `${first}（看过程）`
+}
+
+function noteLimit(agent: NonNullable<ReturnType<typeof agentState>>, log: Run, out: string) {
+  const hit = limitOf(log, out)
+  if (!hit) return false
+  setLimited(log, { resetsAt: hit.resetsAt })
+  const when = hit.resetsAt ? `${whenText(hit.resetsAt)}重置` : "未写重置时间"
+  postLimited(shortSys(`${agent.name} 撞上${hit.label}（${when}）`), {
+    runId: log.id,
+    agentId: agent.id,
+    agentName: agent.name,
+    label: hit.label,
+    resetsAt: hit.resetsAt,
+    state: "open",
+  })
+  return true
+}
+
+function reportFailure(agent: NonNullable<ReturnType<typeof agentState>>, log: Run, failure: string, out: string, what: string) {
+  if (noteLimit(agent, log, out)) return
+  const detail = explain(agent.agentName, failure)
+  putStep(log, {
+    id: "explain",
+    at: Date.now(),
+    kind: "note",
+    state: "failed",
+    title: "失败原因说明",
+    output: detail !== failure ? `${detail}\n\n原始报错：\n${failure}` : failure,
+  })
+  postSystem(shortSys(`${what}没成功：${shortExplain(agent.agentName, failure)}`))
 }
 
 // Runs one command on a seat's session and reports how it went. Its output
@@ -220,6 +652,8 @@ function launch(
   run: Run,
   live: (line: string) => void,
   done: (result: { out: string; failure?: string; stopped?: boolean; lost?: boolean }) => void,
+  // The client's first output: it has the wake.
+  first?: () => void,
 ) {
   const parser = createParser()
   const decoder = new StringDecoder("utf8")
@@ -228,7 +662,9 @@ function launch(
   let err = ""
   let finished = false
   let shownAt = 0
+  let endedTimer: NodeJS.Timeout | undefined
   const take = bindProject((line: string) => {
+    const wasEnded = parser.ended()
     for (const step of parser.feed(line)) {
       putStep(run, step)
       const text = liveLine(step)
@@ -237,47 +673,84 @@ function launch(
         live(text)
       }
     }
+    // Its turn is over. Give the process a moment to exit on its own; if it
+    // stays (a background task it left running keeps it alive), end it here,
+    // so the answer goes up now and not whenever the process gets round to it. Not left
+    // running longer: the seat's next wake resumes the same session.
+    if (!wasEnded && parser.ended() && !finished) {
+      endedTimer = setTimeout(() => {
+        if (finished) return
+        putStep(run, { id: "linger", at: Date.now(), kind: "note", title: `答完了，进程过了 ${seconds(END_GRACE_MS)}还没退出（多半是它在后台挂了任务），已收掉`, state: "done" })
+        kill()
+        finish(0)
+      }, END_GRACE_MS)
+    }
   })
   let stopped = false
+  let quiet: NodeJS.Timeout | undefined
   const finish = bindProject((code: number | null, failure?: string) => {
     if (finished) return
     finished = true
     lane(agent.id).stop = undefined
-    clearTimeout(timer)
+    // A woken run is one-shot: a wait loop it ran (bench_wait) ends with it,
+    // so later mentions wake it again instead of waiting for a loop that's gone.
+    clearStandby(agent.id)
+    clearTimeout(endedTimer)
     clearInterval(quiet)
     if (pending) take(pending)
     const out = parser.answer()
     // Some CLIs print their error to stderr and still exit 0 (WorkBuddy's when
     // signed out); with no answer at all, that error is the outcome.
-    const silent = code === 0 && !out.trim() && run.steps.length === 0 && err.trim()
-    const why = failure ?? (code !== 0 ? tail(err, 160) || `退出码 ${code}` : silent ? tail(err, 160) : undefined)
+    const said = withoutBridgeNoise(err)
+    const silent = code === 0 && !out.trim() && run.steps.length === 0 && said.trim()
+    const why = failure ?? (code !== 0 ? tail(said, 160) || `退出码 ${code}` : silent ? tail(said, 160) : undefined)
     done(stopped ? { out: "", stopped } : { out, failure: why, lost })
   })
 
   // Its own process group, so stopping it also ends what the shell started.
-  const options: SpawnOptionsWithStdioTuple<StdioNull, StdioPipe, StdioPipe> = {
-    detached: true,
-    cwd: process.cwd(),
-    stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      PATH: summonPath(),
-      BENCH_URL: roomUrl(),
-      BENCH_AGENT: agent.agentName,
-      BENCH_UUID: agent.session,
-      BENCH_SESSION: agent.session,
-      // A session the room created: where its first wake starts it.
-      ...(agent.workdir ? { BENCH_NEW_DIR: agent.workdir } : {}),
-    },
+  // Windows runs it through Git Bash (lib/platform.ts) and has no groups.
+  let launch: [string, string[]]
+  try {
+    launch = commandLine(command)
+  } catch (error) {
+    finish(null, (error as Error).message)
+    return
   }
-  // Windows 的 shell 是 cmd.exe，跑不了这些 bash 命令，整体交给 Git Bash。
-  const child =
-    process.platform === "win32"
-      ? spawn(bashBin(), ["-c", command], options)
-      : spawn(command, { ...options, shell: true })
+  let child: ChildProcessByStdio<null, Readable, Readable>
+  try {
+    child = spawn(launch[0], launch[1], {
+      detached: true,
+      windowsHide: true,
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        PATH: summonPath(),
+        BENCH_URL: roomUrl(),
+        BENCH_AGENT: agent.agentName,
+        BENCH_UUID: agent.session,
+        BENCH_SESSION: agent.session,
+        // Lets a hook in the run fetch what calls the seat meanwhile (takeQueued).
+        ...(lane(agent.id).key ? { BENCH_RUN_KEY: lane(agent.id).key } : {}),
+        // A session the room created: where its first wake starts it.
+        ...(agent.workdir ? { BENCH_NEW_DIR: agent.workdir } : {}),
+        // The model the user picked for it (lib/models.ts); unset, the default.
+        ...(agent.modelPick ? { BENCH_MODEL: agent.modelPick } : {}),
+        // And how hard it thinks, for the scripts that pass it on.
+        ...(agent.effortPick ? { BENCH_EFFORT: agent.effortPick } : {}),
+        // Where its context compacts by itself, if the user set one (lib/context.ts).
+        ...compactEnv(agent),
+      },
+    })
+  } catch (error) {
+    // E2BIG (a prompt too long for one argument) and the like: end it here, or
+    // the seat stays 'running' with nothing to stop.
+    finish(null, `起不来：${(error as NodeJS.ErrnoException).code ?? (error as Error).message}`)
+    return
+  }
   const kill = () => {
     try {
-      if (child.pid) process.kill(-child.pid, "SIGTERM")
+      if (child.pid) killTree(child.pid)
     } catch {
       child.kill("SIGTERM")
     }
@@ -287,11 +760,8 @@ function launch(
     kill()
     finish(null)
   }
-  const timer = setTimeout(() => {
-    kill()
-    finish(null, "超过 15 分钟没结束，已停掉")
-  }, RUN_LIMIT_MS)
-  let quiet: NodeJS.Timeout | undefined
+  // No time limit: an agent may work for hours. A run ends when the process
+  // does, when its turn is over (above), or when the user presses stop.
   if (streams(command)) {
     const since = Date.now()
     quiet = setInterval(bindProject(() => {
@@ -301,6 +771,11 @@ function launch(
     }), WAIT_NOTE_MS)
   }
   child.stdout.on("data", bindProject((chunk: Buffer) => {
+    if (first) {
+      const tell = first
+      first = undefined
+      tell()
+    }
     if (quiet) {
       clearInterval(quiet)
       quiet = undefined
@@ -335,15 +810,20 @@ function busy(agentId: string, doing: string) {
     // The current step, while the seat still shows what we put there.
     live(line: string) {
       const still = agentState(agentId)
-      if (!still || still.doing !== shown) return
+      if (!still || (still.doing !== shown && !askSettled(still.doing))) return
       shown = line
       try {
         pulseAgent(agentId, "working", line)
       } catch {}
     },
     settle() {
+      // Whatever it said it was doing in this wake ended with it (lib/status.ts).
+      try {
+        ranUntilNow(agentId)
+      } catch {}
       const still = agentState(agentId)
-      if (still && still.doing === shown) {
+      // A question still unanswered stays up after the run; an answered one gives way.
+      if (still && (still.doing === shown || (askSettled(still.doing) && !still.doing.startsWith("问了")))) {
         try {
           pulseAgent(still.id, "idle", before)
         } catch {}
@@ -357,98 +837,295 @@ function run(agentId: string) {
   if (queue.running) return
   const agent = agentState(agentId)
   if (!agent || !agent.agentName || !agent.session) {
+    note(queue.pending.map((item) => item.id), agentId, "failed", { note: "这个席位没有会话，叫不醒" })
+    dropChecks(queue, "复验人没有会话，叫不醒")
     queue.pending = []
     queue.summary = false
+    queue.compact = false
+    queue.goal = undefined
+    syncLane(agentId)
     return
   }
   const adapter = adapterFor(agent.agentName)
   if (!adapter) {
+    note(queue.pending.map((item) => item.id), agentId, "failed", { note: `没有 ${agent.agentName} 的唤起命令` })
+    dropChecks(queue, `没有 ${agent.agentName} 的唤起命令`)
     queue.pending = []
     queue.summary = false
+    queue.compact = false
+    queue.goal = undefined
+    syncLane(agentId)
     return
   }
+  // Its session is open in a terminal on the page (lib/terminal.ts): what
+  // calls it is typed in there. A summary, a compaction or a word in private
+  // waits until the terminal closes.
+  if (terminalOpen(agentId)) {
+    intoTerminal(agent, queue)
+    return
+  }
+  // Urgent private words from the user always go through, even if the room
+  // queue is paused.
   if (queue.whisper !== undefined) {
     const text = queue.whisper
     queue.whisper = undefined
+    syncLane(agentId)
     answerWhisper(agent, text)
     return
   }
+  // When the user pauses a seat's queue, queued mentions and tasks stay held
+  // in SQLite until resumed (or individually dropped).
+  if (queue.paused) return
+
   if (queue.summary) {
     queue.summary = false
+    syncLane(agentId)
     writeSummary(agent, adapter)
     return
   }
+  if (queue.compact) {
+    queue.compact = false
+    syncLane(agentId)
+    compactSession(agent)
+    return
+  }
+  const check = queue.checks?.shift()
+  if (check) {
+    syncLane(agentId)
+    checkTask(agent, check)
+    return
+  }
+  if (queue.gists?.length) {
+    const ids = queue.gists.splice(0, GIST_BATCH)
+    if (queue.gists.length === 0) queue.gists = undefined
+    writeGists(agent, ids)
+    return
+  }
+  if (queue.goal !== undefined) {
+    const text = queue.goal
+    queue.goal = undefined
+    syncLane(agentId)
+    setGoal(agent, adapter, text)
+    return
+  }
   if (queue.pending.length === 0 && !queue.carry) return
+  // Waiting to try a failed wake again: its timer runs it. A new message for
+  // the seat goes now and takes the waiting ones along.
+  if (queue.retryAt && queue.pending.length === 0 && Date.now() < queue.retryAt) return
+  clearRetry(queue)
 
-  const seen = catchUp(agentId, CATCH_UP_CHARS)
+  const seen = catchUp(agentId, CATCH_UP_CHARS, queue.dropped ? new Set(queue.dropped) : undefined)
+  queue.dropped = undefined
   // Its inbox may already have shown it the mention; fall back to the queue.
-  const fresh = seen.text || queue.pending.join("\n\n")
+  const fresh = seen.text || queue.pending.map((item: { line: string }) => item.line).join("\n\n")
   const carried = queue.carry
   queue.carry = undefined
-  const body = carried
-    ? `【刚才被打断、还没回的】\n${carried}${fresh ? `\n\n【之后的新消息】\n${fresh}` : ""}`
-    : fresh
+  const body = withCarry(carried, fresh)
+  const owes = owesLine(agentId, body)
+  const wrapped = envelope(owes ? `${body}\n\n${owes}` : body, seen.skipped, seen.summary, adapter.reply === "stdout", agent.agentName ?? "", Boolean(agent.autoFull), agent)
   const command = commandFor(
     agent.agentName,
     agent.session,
-    introduce(agent) + envelope(body, seen.skipped, seen.summary, adapter.reply === "stdout"),
+    introduce(agent) + wrapped.text,
+    agent.modelPick,
+    agent.effortPick,
   )
   const hop = queue.hops
   const trigger = queue.trigger
+  const answering = [...(queue.carryIds ?? []), ...queue.pending.map((item) => item.id)]
+  queue.carryIds = undefined
   queue.pending = []
   queue.hops = 0
   queue.trigger = undefined
-  if (!command) return
+  syncLane(agentId)
+  if (!command) {
+    note(answering, agentId, "failed", { note: "拼不出它的唤起命令" })
+    return
+  }
 
   queue.running = true
-  const log = startRun(agentId, agent.name, "reply")
-  log.replyTo = trigger
+  const startedLink = { agentName: agent.agentName, session: agent.session }
+  const log = startRun(agentId, agent.name, "reply", { project: currentProject(), body, replyTo: trigger })
+  queue.key = randomBytes(12).toString("hex")
+  queue.project = currentProject()
+  queue.log = log
+  queue.midHop = undefined
+  queue.calls = answering
+  note(answering, agentId, "started", { runId: log.id })
   const seat = busy(agentId, "被点到了，正在回复")
   launch(agent, command, log, seat.live, ({ out, failure, stopped, lost }) => {
     queue.running = false
+    queue.key = undefined
+    queue.log = undefined
+    // Those it was handed in the middle of the run are answered with it.
+    const answered = queue.calls ?? answering
+    queue.calls = undefined
+    const reach = Math.max(hop, queue.midHop ?? 0)
+    queue.midHop = undefined
     const still = agentState(agentId)
+    const sameBinding = still?.agentName === startedLink.agentName && still?.session === startedLink.session
     if (lost && !stopped) {
-      postSystem(`${agent.name} 这次有一行输出太长（超过 8MB）没读，下面贴出的回答可能不完整，「查看过程」里能看到读到的部分`)
+      postSystem(shortSys(`${agent.name} 单行超 8MB 已略过（看过程）`))
     }
     if (stopped) {
+      if (queue.whisper === undefined) queue.retries = undefined
       // Stopped for an interjection: pick these messages up again after it.
       if (queue.whisper !== undefined) {
         queue.carry = body
+        queue.carryIds = answered
         queue.trigger ??= trigger
+        syncLane(agentId)
+        note(answered, agentId, "queued", { note: "被单独说打断，回完接着做" })
+      } else {
+        note(answered, agentId, "stopped")
       }
       endRun(log, "failed", queue.whisper !== undefined ? "被单独插话打断，回完接着做" : "被你停下了")
       seat.settle()
       run(agentId)
       return
     } else if (failure) {
-      postSystem(`唤起 ${agent.name} 没成功：${explain(agent.agentName, failure)}`)
-    } else if (adapter.reply === "stdout" && still && out) {
+      const tries = queue.retries ?? 0
+      const delays = retryDelays()
+      const network = !limitOf(log, out) && isNetworkFailure(failure, failedStep(log))
+      if (network && netRetry() && tries < delays.length && sameBinding) {
+        // The network dropped: the same messages go again by themselves after
+        // a while, as if the wake had been cut short. Nothing is said in the
+        // room unless the last try fails too.
+        const wait = delays[tries]
+        queue.retries = tries + 1
+        queue.carry = body
+        queue.carryIds = answered
+        queue.trigger ??= trigger
+        queue.hops = Math.max(queue.hops, hop)
+        queue.retryAt = Date.now() + wait
+        syncLane(agentId)
+        note(answered, agentId, "retrying", { note: `${tries + 1}/${delays.length}，${seconds(wait)}后再叫：${failure}` })
+        endRun(log, "failed", `网络断了，${seconds(wait)}后自动重试（${tries + 1}/${delays.length}）：${failure}`)
+        seat.settle()
+        armRetry(agentId, wait)
+        return
+      }
+      queue.retries = undefined
+      const tried = network && tries > 0 ? `（自动重试了 ${tries} 次）` : ""
+      note(answered, agentId, "failed", { note: `${failure}${tried}` })
+      reportFailure(agent, log, `${failure}${tried}`, out, `${agent.name} 叫醒`)
+    } else if (adapter.reply === "stdout" && still && sameBinding && out) {
       try {
         // Posted while the run is still open, so the message links to it.
-        const said = sayAs({ type: "agent", id: still.id, name: still.name }, { text: out.slice(0, 4000) })
-        hops().set(said.message.id, hop + 1)
+        const said = sayAs({ type: "agent", id: still.id, name: still.name }, { text: out.slice(0, 4000) }, { final: true })
+        hops().set(said.message.id, reach + 1)
         if (hops().size > 500) hops().delete(hops().keys().next().value ?? "")
       } catch (error) {
         console.error(error)
       }
     }
-    if (!failure && agent.fresh) markWoken(agentId)
+    if (!failure) {
+      queue.retries = undefined
+      markWoken(agentId, startedLink, wrapped.rules)
+      // Ended well. Whether it spoke is a separate fact: a wake that ran to
+      // the end without a word in the room is not an answer.
+      const said = saidInRun(agentId, log.id)
+      note(answered, agentId, said ? "answered" : "silent")
+      // What it took by itself meanwhile (a wait loop inside this wake) too.
+      if (said) {
+        try {
+          settleCalls(agentId)
+        } catch {}
+      }
+    }
     endRun(log, failure ? "failed" : "done", failure ? `没成功：${failure}` : undefined)
     seat.settle()
     run(agentId)
-  })
+  }, () => note(queue.calls, agentId, "picked", { from: ["started"], run: log.id }))
+}
+
+// The error step the client's own stream ended on, if any (lib/events.ts).
+function failedStep(log: Run) {
+  return log.steps.find((step) => step.kind === "note" && step.state === "failed")?.title
+}
+
+function clearRetry(queue: Lane) {
+  clearTimeout(queue.retryTimer)
+  queue.retryTimer = undefined
+  queue.retryAt = undefined
+}
+
+function armRetry(agentId: string, wait: number) {
+  const queue = lane(agentId)
+  clearTimeout(queue.retryTimer)
+  queue.retryTimer = setTimeout(
+    bindProject(() => {
+      queue.retryTimer = undefined
+      queue.retryAt = undefined
+      // Stopped or taken out of the queue meanwhile: nothing left to try.
+      if (!queue.carry) {
+        queue.retries = undefined
+        return
+      }
+      run(agentId)
+    }),
+    wait,
+  )
+}
+
+function intoTerminal(agent: NonNullable<ReturnType<typeof agentState>>, queue: ReturnType<typeof lane>) {
+  if (queue.paused) return
+  // A /goal is typed in just as the user wrote it: the client's own command.
+  if (queue.goal !== undefined && accepting(agent.id)) {
+    deliver(agent.id, goalLine(queue.goal))
+    queue.goal = undefined
+    syncLane(agent.id)
+  }
+  // On its way out: it all waits for the closing, then runs the usual way.
+  if ((queue.pending.length === 0 && !queue.carry) || !accepting(agent.id)) return
+  const seen = catchUp(agent.id, CATCH_UP_CHARS, queue.dropped ? new Set(queue.dropped) : undefined)
+  queue.dropped = undefined
+  const fresh = seen.text || queue.pending.map((item: { line: string }) => item.line).join("\n\n")
+  const carried = queue.carry
+  queue.carry = undefined
+  const body = withCarry(carried, fresh)
+  clearRetry(queue)
+  queue.retries = undefined
+  // No wake to follow from here on: it counts as answered when the seat next
+  // speaks in the room (settleCalls).
+  note([...(queue.carryIds ?? []), ...queue.pending.map((item) => item.id)], agent.id, "picked", { note: "打进了它开着的终端" })
+  queue.carryIds = undefined
+  queue.pending = []
+  queue.hops = 0
+  queue.trigger = undefined
+  syncLane(agent.id)
+  // Typed in, there is no answer to read off stdout: it replies with bench_say.
+  // Its permission prompts show in the terminal itself, not on the page.
+  const startedLink = { agentName: agent.agentName, session: agent.session }
+  const owes = owesLine(agent.id, body)
+  const wrapped = envelope(owes ? `${body}\n\n${owes}` : body, seen.skipped, seen.summary, false, "", false, agent)
+  deliver(agent.id, introduce(agent) + wrapped.text)
+  markWoken(agent.id, startedLink, wrapped.rules)
+}
+
+export function isSeatBusy(agentId: string) {
+  return Boolean(lanesMap().get(agentId)?.running) || terminalOpen(agentId)
+}
+
+// The user opens a seat's terminal. Not while a headless wake runs on the
+// same session: they would both write to it.
+export function openSeatTerminal(agentId: string, cols?: unknown, rows?: unknown) {
+  const agent = agentState(agentId)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  if (lane(agentId).running) throw new ApiError(409, `${agent.name} 正在跑一轮，等它做完或先停下，再开终端`)
+  return openTerminal(agentId, cols, rows)
 }
 
 function writeSummary(agent: NonNullable<ReturnType<typeof agentState>>, adapter: Adapter) {
   const byStdout = adapter.reply === "stdout"
   const prompt = summaryPrompt(byStdout)
-  const command = commandFor(agent.agentName ?? "", agent.session ?? "", prompt.text)
+  const command = commandFor(agent.agentName ?? "", agent.session ?? "", prompt.text, agent.modelPick, agent.effortPick)
   if (!command) return
   const queue = lane(agent.id)
   queue.running = true
   const asked = Date.now()
-  startSummaryJob(agent.id, prompt.upToSeq)
-  const log = startRun(agent.id, agent.name, "summary")
+  startSummaryJob(agent.id, prompt.upToSeq, prompt.flowsAt)
+  const log = startRun(agent.id, agent.name, "summary", { project: currentProject() })
   const seat = busy(agent.id, "在写房间摘要")
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
@@ -459,25 +1136,423 @@ function writeSummary(agent: NonNullable<ReturnType<typeof agentState>>, adapter
       // An interjection asks for the summary again afterwards; a plain stop drops it.
       if (queue.whisper !== undefined) queue.summary = true
     } else if (failure) {
-      postSystem(`请 ${agent.name} 写摘要没成功：${explain(agent.agentName, failure)}`)
+      reportFailure(agent, log, failure, out, `${agent.name} 写摘要`)
     } else if (byStdout) {
       try {
-        saveSummary(out, agent.name, prompt.upToSeq)
+        saveSummary(out, agent.name, prompt.upToSeq, prompt.flowsAt)
       } catch {
-        postSystem(`${agent.name} 没写出摘要`)
+        postSystem(shortSys(`${agent.name} 未写出房间摘要`))
       }
     } else if ((snapshot().summary?.at ?? 0) < asked) {
       // Some models write the summary as their answer instead of calling
       // bench_summary; a full one in the asked format is taken as handed in.
       const written = out.slice(out.indexOf("## 结论")).trim()
       if (out.includes("## 结论") && written.includes("## 进行中") && written.includes("## 待定")) {
-        saveSummary(written, agent.name, prompt.upToSeq)
+        saveSummary(written, agent.name, prompt.upToSeq, prompt.flowsAt)
       } else {
-        postSystem(`${agent.name} 这一轮没交摘要`)
+        postSystem(shortSys(`${agent.name} 本轮未交房间摘要`))
       }
     }
     run(agent.id)
   })
+}
+
+// 「请验收时先复验」: when an owner asks for review, the project's checker
+// (Agent.checker, set in the project settings) is woken on its own, like a
+// summary: nothing goes into the room. It gets the task and is told to look
+// without changing anything, and to answer with one verdict line; the room
+// reads that off its output (no bridge tool to add, so no client has to
+// restart its bridge). The verdict stays on the task (Task.check) for the
+// review card; a "failed" doesn't send the task back, the user decides.
+const VERDICT = /复验结论\s*[:：]\s*(通过|没过|没验到)/g
+const VERDICT_STATE = { 通过: "passed", 没过: "failed", 没验到: "unverified" } as const
+
+function requestCheck(taskId: string, at: number) {
+  const seat = snapshot().agents.find((item) => item.checker)
+  const skip = (note: string) => setTaskCheck(taskId, at, { state: "skipped", note })
+  if (!seat) return skip("复验人已经取消了，这次没复验")
+  const agent = agentState(seat.id)
+  if (!agent?.agentName || !agent.session || !adapterFor(agent.agentName)) {
+    return skip(`复验人 ${seat.name} 叫不醒（没有会话或唤起命令），这次跳过`)
+  }
+  if (isStandby(agent.id)) return skip(`复验人 ${seat.name} 正挂在 bench_wait 里自己守着房间，叫不醒，这次跳过`)
+  const queue = lane(agent.id)
+  queue.checks = [...(queue.checks ?? []).filter((item) => item.taskId !== taskId), { taskId, at }]
+  syncLane(agent.id)
+  run(agent.id)
+}
+
+// Checks a seat had queued, when it can't take them after all.
+function dropChecks(queue: Lane, why: string) {
+  for (const item of queue.checks ?? []) {
+    try {
+      setTaskCheck(item.taskId, item.at, { state: "error", note: `复验没跑成：${why}` })
+    } catch {}
+  }
+  queue.checks = undefined
+}
+
+// After a restart: checks that were queued or running never finish.
+function abandonChecks() {
+  for (const project of listProjects()) {
+    try {
+      inProject(project.id, () => {
+        for (const task of snapshot().tasks) {
+          if (task.check && (task.check.state === "queued" || task.check.state === "running")) {
+            setTaskCheck(task.id, task.check.at, { state: "error", note: "复验没跑成：服务器重启，打断了" })
+          }
+        }
+      })
+    } catch {}
+  }
+}
+
+function checkPrompt(task: Task) {
+  const dir = currentProjectInfo().dir
+  const steps = (task.steps ?? []).map((step, index) => `${index + 1}. [${step.state === "done" ? "做完" : step.state === "doing" ? "在做" : "待做"}] ${step.text}${step.note ? `\n   说明：${step.note}` : ""}`)
+  return [
+    `【并坐房间请你复验一条待办】${userName()} 验收之前，先由你照着验一遍。这一轮不进群聊，只有房间读你的回答，${userName()} 会在验收卡片上看到你的结论。`,
+    "",
+    `待办：「${task.title}」（${task.id}）`,
+    `负责人：${task.ownerName ?? "没有"}`,
+    dir ? `项目目录：${dir}` : "项目没设目录。",
+    task.detail ? `说明：\n${task.detail}` : "",
+    steps.length ? `步骤：\n${steps.join("\n")}` : "",
+    task.review?.note ? `负责人请验收时写的「怎么看效果」：\n${task.review.note}` : "",
+    "",
+    "要求：",
+    "- 只读：不改工作区的代码和数据，不提交，不重启服务，不在群里说话（不用 bench_say），也不改这条待办。",
+    "- 要跑起来看，就按项目目录里 MAINTENANCE.md 的做法起隔离副本，用副本自己的数据和口令，用完删掉。",
+    "- 只验你真的验到的；没法验的（比如要真机、要花额度、要人眼看）写进「没验到的」。",
+    "",
+    "回答直接输出，格式：",
+    "第一行只写一个结论：复验结论：通过 / 复验结论：没过 / 复验结论：没验到",
+    "接着写依据：做了什么、看到了什么。",
+    "最后一段以「没验到的：」开头，列出没验到的部分；全验到了就写「没验到的：无」。",
+  ]
+    .filter((line, index, all) => line || all[index - 1])
+    .join("\n")
+}
+
+function verdictOf(out: string): Pick<Task["check"] & object, "state" | "note"> {
+  const found = [...out.matchAll(VERDICT)].at(-1)
+  if (!found) {
+    const tail = out.trim().slice(-200)
+    return { state: "error", note: `复验没交结论${tail ? `，它最后说：${tail}` : ""}` }
+  }
+  const rest = out.slice((found.index ?? 0) + found[0].length).trim()
+  return { state: VERDICT_STATE[found[1] as keyof typeof VERDICT_STATE], note: rest.slice(0, 2000) || undefined }
+}
+
+function checkTask(agent: NonNullable<ReturnType<typeof agentState>>, item: { taskId: string; at: number }) {
+  const task = snapshot().tasks.find((one) => one.id === item.taskId)
+  // Sent back, signed off or asked again meanwhile: this check is moot.
+  if (!task || task.check?.at !== item.at || task.review?.state !== "waiting") {
+    run(agent.id)
+    return
+  }
+  const command = commandFor(agent.agentName ?? "", agent.session ?? "", checkPrompt(task), agent.modelPick, agent.effortPick)
+  if (!command) {
+    setTaskCheck(item.taskId, item.at, { state: "error", note: "复验没跑成：拼不出唤起命令" })
+    run(agent.id)
+    return
+  }
+  const queue = lane(agent.id)
+  queue.running = true
+  const log = startRun(agent.id, agent.name, "check", { project: currentProject(), ask: `复验「${task.title}」` })
+  setTaskCheck(item.taskId, item.at, { state: "running", runId: log.id })
+  const seat = busy(agent.id, `在复验「${task.title}」`)
+  launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
+    queue.running = false
+    const verdict = stopped ? null : failure ? null : verdictOf(out)
+    endRun(
+      log,
+      stopped || failure || verdict?.state === "error" ? "failed" : "done",
+      stopped ? "被停下了" : failure ? `没成功：${failure}` : verdict?.state === "error" ? "没交结论" : undefined,
+    )
+    if (!stopped && !failure) log.answer = out.slice(0, 4000)
+    seat.settle()
+    if (stopped) setTaskCheck(item.taskId, item.at, { state: "error", note: "复验没跑成：被停下了" })
+    else if (failure) {
+      setTaskCheck(item.taskId, item.at, { state: "error", note: `复验没跑成：${failure}` })
+      noteLimit(agent, log, out)
+    } else if (verdict) setTaskCheck(item.taskId, item.at, verdict)
+    run(agent.id)
+  })
+}
+
+// 「谁来补摘要句」: a long reply whose first line the rules could not use as
+// its gist (lib/text.ts gistOf) waits a few seconds for others, then the
+// project's summary seat (Agent.gister) is woken with the batch on its own,
+// like a check: nothing goes into the room. It answers one line per message;
+// the room writes those back as Message.gist (by its name). A failed batch
+// is let go: no retry, no note in the room, the page shows the rules' cut.
+// Its session grows by a batch at a time, so every GIST_COMPACT_EVERY
+// batches the room compacts it (Claude Code and Codex; others compact by
+// themselves or not at all).
+const GIST_LONG = 200
+const GIST_BATCH = 12
+const GIST_GATHER_MS = Number(process.env.BENCH_GIST_MS) || 5_000
+const GIST_COMPACT_EVERY = 20
+// The prompt rides in one command-line argument (see SUMMARY_PROMPT_BYTES).
+const GIST_PROMPT_BYTES = 80_000
+const GIST_EACH_CHARS = 2_000
+
+function noteGistless(message: Message) {
+  if (message.kind !== "chat" || message.authorId === "human" || message.authorId === "room") return
+  if (message.gist || message.ask || message.recalled || message.text.length <= GIST_LONG) return
+  if (!gisterSeat()) return
+  const project = currentProject()
+  const gather = (g().__benchGistGather ??= new Map())
+  const batch = gather.get(project) ?? { ids: [] }
+  gather.set(project, batch)
+  batch.ids.push(message.id)
+  if (batch.ids.length >= GIST_BATCH) flushGists(project)
+  else batch.timer ??= setTimeout(() => flushGists(project), GIST_GATHER_MS)
+}
+
+function flushGists(project: string) {
+  const batch = g().__benchGistGather?.get(project)
+  if (!batch) return
+  g().__benchGistGather?.delete(project)
+  clearTimeout(batch.timer)
+  try {
+    inProject(project, () => {
+      const seat = gisterSeat()
+      if (!seat) return
+      const agent = agentState(seat.id)
+      if (!agent?.agentName || !agent.session || !adapterFor(agent.agentName) || isStandby(agent.id)) return
+      const queue = lane(agent.id)
+      queue.gists = [...new Set([...(queue.gists ?? []), ...batch.ids])].slice(-GIST_BATCH * 4)
+      run(agent.id)
+    })
+  } catch (error) {
+    console.error(error)
+  }
+}
+
+function gistPrompt(list: Message[]) {
+  const parts: string[] = []
+  let bytes = 0
+  const taken: Message[] = []
+  for (const message of list) {
+    const text = message.text.length > GIST_EACH_CHARS ? `${message.text.slice(0, GIST_EACH_CHARS)}…（后面略）` : message.text
+    const part = `【${message.id}】${message.authorName} · ${stamp(message.createdAt)}\n${text}`
+    if (taken.length > 0 && bytes + Buffer.byteLength(part) > GIST_PROMPT_BYTES) break
+    bytes += Buffer.byteLength(part)
+    parts.push(part)
+    taken.push(message)
+  }
+  const text = [
+    `【并坐房间请你给下面 ${taken.length} 条回复各写一句摘要】这一轮不进群聊，只有房间读你的回答。群里会在那条回复的位置只显示你写的这一句，点开才看全文。`,
+    `每条写一句 60 字以内的结论：做完了什么、结果怎样、要 ${userName()} 做什么。只照原文写，不评价，不添原文没有的事，不要用 @。`,
+    "不要调用工具，不要改文件，不要在群里说话。",
+    "回答直接输出，一条一行，格式是「[消息 id] 摘要句」，例如：",
+    "[m_1234abcd] 网络重试做完了，等你验收，重启 4399 后生效。",
+    "",
+    parts.join("\n\n"),
+  ].join("\n")
+  return { text, taken }
+}
+
+// One line a summary seat wrote for a message: no @ (it calls nobody, but
+// shown on the page it would look like a call), no wrapping quotes, short.
+function cleanGist(line: string) {
+  const text = line
+    .replace(/[@＠]/g, "")
+    .replace(/^[\s"'“”「」]+|[\s"'“”「」]+$/g, "")
+    .replace(/\s+/g, " ")
+  return text.length > GIST_MAX ? `${text.slice(0, GIST_MAX - 1)}…` : text
+}
+
+function writeGists(agent: NonNullable<ReturnType<typeof agentState>>, ids: string[]) {
+  const messages = snapshot().messages
+  const wanted = ids
+    .map((id) => messages.find((message) => message.id === id))
+    .filter((message): message is Message => Boolean(message && !message.recalled && !message.gist))
+  if (wanted.length === 0) {
+    run(agent.id)
+    return
+  }
+  const { text, taken } = gistPrompt(wanted)
+  const command = commandFor(agent.agentName ?? "", agent.session ?? "", text, agent.modelPick, agent.effortPick)
+  if (!command) {
+    run(agent.id)
+    return
+  }
+  const queue = lane(agent.id)
+  queue.running = true
+  const log = startRun(agent.id, agent.name, "gist", { project: currentProject(), ask: `补 ${taken.length} 条回复的摘要句` })
+  const seat = busy(agent.id, `在补 ${taken.length} 条回复的摘要句`)
+  launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
+    queue.running = false
+    let wrote = 0
+    if (!stopped && !failure) {
+      const mine = new Set(taken.map((message) => message.id))
+      for (const line of out.split("\n")) {
+        const found = /^\s*[\[【(（]?\s*(m_[0-9a-z]+)\s*[\]】)）]?\s*[:：-]?\s*(.+)$/i.exec(line)
+        if (!found || !mine.has(found[1])) continue
+        const gist = cleanGist(found[2])
+        if (!gist) continue
+        mine.delete(found[1])
+        try {
+          if (setMessageGist(found[1], { text: gist, by: agent.name, at: Date.now() })) wrote++
+        } catch (error) {
+          console.error(error)
+        }
+      }
+      log.answer = out.slice(0, 4000)
+    }
+    endRun(
+      log,
+      stopped || failure || wrote === 0 ? "failed" : "done",
+      stopped ? "被停下了" : failure ? `没成功：${failure}` : wrote === 0 ? "没交出摘要句" : `补了 ${wrote}/${taken.length} 条`,
+    )
+    seat.settle()
+    // Every so many batches, compact its session so it doesn't grow forever.
+    const batches = (g().__benchGistBatches ??= new Map())
+    const done = (batches.get(agent.id) ?? 0) + 1
+    batches.set(agent.id, done)
+    if (done % GIST_COMPACT_EVERY === 0 && CONTEXT_KINDS.includes(agent.agentName ?? "")) queue.compact = true
+    run(agent.id)
+  })
+}
+
+// The user asked to compact a seat's context: one turn of /compact on its
+// session (Claude Code runs it headless; scripts/codex-app.mjs turns it into
+// thread/compact/start). Nothing goes into its conversation besides the
+// summary the client writes itself.
+function tokensText(context: SeatContext | null) {
+  if (!context || context.tokens === null) return null
+  return context.tokens >= 10_000 ? `${(context.tokens / 10_000).toFixed(1)} 万` : `${context.tokens}`
+}
+
+function compactSession(agent: NonNullable<ReturnType<typeof agentState>>) {
+  const command = commandFor(agent.agentName ?? "", agent.session ?? "", "/compact", agent.modelPick, agent.effortPick)
+  if (!command) return
+  const queue = lane(agent.id)
+  queue.running = true
+  const before = seatContext(agent.agentName, agent.session, agent)
+  const log = startRun(agent.id, agent.name, "compact", { project: currentProject() })
+  const seat = busy(agent.id, "在压缩上下文")
+  launch(agent, command, log, seat.live, ({ out, failure: said, stopped }) => {
+    queue.running = false
+    const after = stopped ? null : seatContext(agent.agentName, agent.session, agent)
+    // Only a new compaction in its record counts: a short conversation
+    // gets "Not enough messages to compact." and stays as it was. And one
+    // that is there has worked, whatever the process said on the way out.
+    const done = (after?.compacted?.at ?? 0) > (before?.compacted?.at ?? 0)
+    const failure = done ? undefined : said
+    endRun(log, failure || stopped ? "failed" : "done", stopped ? "被停下了" : failure ? `没成功：${failure}` : undefined)
+    seat.settle()
+    if (failure && !stopped) reportFailure(agent, log, failure, out, `${agent.name} 压缩`)
+    else if (!stopped) {
+      if (!done && out.trim()) {
+        putStep(log, { id: "compact-note", at: Date.now(), kind: "note", state: "done", title: "未压缩原因", output: out.trim() })
+      }
+      const was = tokensText(before)
+      const now = tokensText(after)
+      postSystem(
+        shortSys(
+          !done
+            ? `${agent.name} 本次未压缩${out.trim() ? "（看过程）" : ""}`
+            : now
+              ? `${agent.name} 已压缩${was ? `：${was}→${now}` : `（现 ${now}）`}`
+              : `${agent.name} 已压缩上下文`,
+        ),
+      )
+    }
+    run(agent.id)
+  })
+}
+
+export function requestCompact(agentId: string) {
+  const agent = wakeable(agentId)
+  if (!CONTEXT_KINDS.includes(agent.agentName ?? "")) {
+    throw new ApiError(400, `${agent.name} 这种客户端房间还不会替它压缩，在它自己的窗口里用 /compact`)
+  }
+  const queue = lane(agent.id)
+  if (queue.running || queue.compact) throw new ApiError(409, `${agent.name} 正在忙，等这一轮做完再压缩`)
+  queue.compact = true
+  syncLane(agent.id)
+  run(agent.id)
+  return { started: queue.running }
+}
+
+// /goal from the room's input (components/room/composer.tsx): the client's
+// own goal command, run on the seat's session as it is. Claude Code takes
+// "/goal <condition>" headless and keeps working until the condition holds;
+// scripts/codex-app.mjs turns it into thread/goal/set, and Codex then works
+// on it by itself. The goal stays on the session: later wakes keep at it
+// until it is met or cleared ("/goal clear"). What it says at the end goes
+// into the room as its reply, and messages that call it meanwhile go into
+// the run the way they do in a reply run (takeQueued).
+const GOAL_KINDS = ["claude", "codex"]
+const CLEAR_GOAL = /^(clear|清除|清掉)$/i
+
+function goalLine(text: string) {
+  return CLEAR_GOAL.test(text) ? "/goal clear" : `/goal ${text}`
+}
+
+function setGoal(agent: NonNullable<ReturnType<typeof agentState>>, adapter: Adapter, text: string) {
+  const command = commandFor(agent.agentName ?? "", agent.session ?? "", goalLine(text), agent.modelPick, agent.effortPick)
+  if (!command) return
+  const clearing = CLEAR_GOAL.test(text)
+  const queue = lane(agent.id)
+  queue.running = true
+  const startedLink = { agentName: agent.agentName, session: agent.session }
+  const log = startRun(agent.id, agent.name, "goal", { project: currentProject(), ask: text })
+  queue.key = randomBytes(12).toString("hex")
+  queue.project = currentProject()
+  queue.log = log
+  queue.midHop = undefined
+  const seat = busy(agent.id, clearing ? "在清掉目标" : "在按目标干活")
+  launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
+    queue.running = false
+    queue.key = undefined
+    queue.log = undefined
+    queue.midHop = undefined
+    const still = agentState(agent.id)
+    const sameBinding = still?.agentName === startedLink.agentName && still?.session === startedLink.session
+    if (failure && !stopped) reportFailure(agent, log, failure, out, clearing ? `${agent.name} 清目标` : `${agent.name} 设目标`)
+    else if (!stopped && clearing) postSystem(shortSys(`${agent.name} 已清除目标`))
+    else if (!stopped && adapter.reply === "stdout" && still && sameBinding && out) {
+      try {
+        sayAs({ type: "agent", id: still.id, name: still.name }, { text: out.slice(0, 4000) })
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!failure) markWoken(agent.id, startedLink)
+    endRun(log, failure || stopped ? "failed" : "done", stopped ? "被你停下了" : failure ? `没成功：${failure}` : undefined)
+    seat.settle()
+    run(agent.id)
+  })
+}
+
+export function requestGoal(agentId: string, input: unknown) {
+  const agent = wakeable(agentId)
+  const text = typeof input === "string" ? input.trim() : ""
+  if (!text) throw new ApiError(400, "/goal 后面写上要达成什么，或者 clear 清掉目标")
+  if (text.length > 4000) throw new ApiError(400, "目标太长了，4000 字以内")
+  if (!GOAL_KINDS.includes(agent.agentName ?? "")) {
+    throw new ApiError(400, `${agent.name} 这种客户端没有 /goal（现在只有 Claude Code 和 Codex 有）`)
+  }
+  const queue = lane(agent.id)
+  if (queue.goal !== undefined) throw new ApiError(409, `上一条 /goal 还没交给 ${agent.name}，稍等`)
+  queue.goal = text
+  syncLane(agent.id)
+  const clearing = CLEAR_GOAL.test(text)
+  postSystem(
+    shortSys(
+      clearing
+        ? `正在清除 ${agent.name} 的目标`
+        : `已给 ${agent.name} 设目标（/stop 可停）`,
+    ),
+  )
+  const waiting = queue.running || terminalOpen(agent.id) || Boolean(queue.paused)
+  run(agent.id)
+  return { queued: waiting && !terminalOpen(agent.id) }
 }
 
 // Something the user says to one seat alone. It doesn't go into the room and
@@ -485,7 +1560,7 @@ function writeSummary(agent: NonNullable<ReturnType<typeof agentState>>, adapter
 // dialog lists them.
 function whisperPrompt(text: string, interrupted: boolean) {
   return [
-    "【并坐房间里的 Orion 单独对你说】",
+    `【并坐房间里的 ${userName()} 单独对你说】`,
     "这句话没有发到群里，只有你看得到；你的回答也只给他看，不会贴进群聊，不要用 bench_say 发到群里。",
     interrupted ? "你刚才手上的事被这句话打断了。先回应这句；回完之后房间会把你没回完的消息重新交给你，接着做就行。" : "",
     "",
@@ -500,18 +1575,27 @@ function whisperPrompt(text: string, interrupted: boolean) {
 function answerWhisper(agent: NonNullable<ReturnType<typeof agentState>>, text: string) {
   const queue = lane(agent.id)
   const interrupted = Boolean(queue.carry) || queue.summary === true
-  const command = commandFor(agent.agentName ?? "", agent.session ?? "", introduce(agent) + whisperPrompt(text, interrupted))
+  const command = commandFor(
+    agent.agentName ?? "",
+    agent.session ?? "",
+    introduce(agent) + whisperPrompt(text, interrupted),
+    agent.modelPick,
+    agent.effortPick,
+  )
   if (!command) return
   queue.running = true
-  const log = startRun(agent.id, agent.name, "private")
-  log.ask = text
+  const startedLink = { agentName: agent.agentName, session: agent.session }
+  const log = startRun(agent.id, agent.name, "private", { project: currentProject(), ask: text })
   const seat = busy(agent.id, "在回你单独说的话")
   launch(agent, command, log, seat.live, ({ out, failure, stopped }) => {
     queue.running = false
     if (!stopped && !failure) {
       log.answer = out.slice(0, 4000)
-      if (agent.fresh) markWoken(agent.id)
+      markWoken(agent.id, startedLink)
     }
+    // Nothing is said in the room about a failed private turn, except that the
+    // account ran out: that one comes with its card.
+    if (failure && !stopped) noteLimit(agent, log, out)
     endRun(log, failure || stopped ? "failed" : "done", stopped ? "被停下了" : failure ? `没成功：${failure}` : undefined)
     seat.settle()
     run(agent.id)
@@ -538,6 +1622,7 @@ export function whisper(agentId: string, text: string) {
   const queue = lane(agent.id)
   if (queue.whisper !== undefined) throw new ApiError(409, `上一句还没交给 ${agent.name}，稍等`)
   queue.whisper = clean
+  syncLane(agent.id)
   const interrupted = queue.running
   if (interrupted) queue.stop?.()
   else run(agent.id)
@@ -549,13 +1634,179 @@ export function stopAgent(agentId: string) {
   const agent = agentState(agentId)
   if (!agent) throw new ApiError(404, "这个席位不在了")
   const queue = lane(agentId)
-  if (!queue.stop) throw new ApiError(409, `${agent.name} 现在没在跑`)
+  if (!queue.stop && queue.retryAt) {
+    // Waiting to try a wake again after the network dropped: no more tries.
+    clearRetry(queue)
+    queue.retries = undefined
+    const dropped = queue.pending.length
+    note(queue.carryIds, agentId, "stopped", { note: "等重试时被你停下了" })
+    note(queue.pending.map((item) => item.id), agentId, "dropped", { note: "停止时一起取消了" })
+    queue.carryIds = undefined
+    queue.carry = undefined
+    queue.pending = []
+    queue.trigger = undefined
+    queue.hops = 0
+    syncLane(agentId)
+    return { dropped, retryCancelled: true }
+  }
+  if (!queue.stop) {
+    // Marked running with no process to stop: a start that failed halfway
+    // (spawn E2BIG once left a summary job behind). Clear the marks so the
+    // seat is free again, instead of answering "not running" to a seat the
+    // page shows as working.
+    const stale = queue.running || summaryJob()?.agentId === agentId || activeRun(agentId)
+    if (!stale) throw new ApiError(409, `${agent.name} 现在没在跑`)
+    const dropped = queue.pending.length
+    note([...queue.pending.map((item) => item.id), ...(queue.carryIds ?? [])], agentId, "dropped", { note: "停止时一起取消了" })
+    note(queue.calls, agentId, "cut", { note: "进程已经不在了" })
+    queue.calls = undefined
+    queue.carryIds = undefined
+    queue.pending = []
+    queue.carry = undefined
+    dropChecks(queue, "复验人被停下了")
+    queue.gists = undefined
+    queue.summary = false
+    queue.compact = false
+    queue.goal = undefined
+    queue.running = false
+    endSummaryJob(agentId)
+    const orphan = activeRun(agentId)
+    if (orphan) endRun(orphan, "failed", "进程已经不在了，状态被清掉")
+    try {
+      pulseAgent(agentId, "idle", "")
+    } catch {}
+    syncLane(agentId)
+    return { dropped, cleared: true }
+  }
   const dropped = queue.pending.length
+  note([...queue.pending.map((item) => item.id), ...(queue.carryIds ?? [])], agentId, "dropped", { note: "停止时一起取消了" })
+  queue.carryIds = undefined
   queue.pending = []
   queue.carry = undefined
+  dropChecks(queue, "复验人被停下了")
+  queue.gists = undefined
   queue.summary = false
+  queue.compact = false
+  queue.goal = undefined
+  clearRetry(queue)
+  queue.retries = undefined
+  syncLane(agentId)
   queue.stop()
   return { dropped }
+}
+
+// Pause or resume automatic wakes on a seat's lane. Queued messages stay safe
+// in SQLite and can be inspected or dropped individually while paused.
+export function pauseQueue(agentId: string, paused: boolean) {
+  const agent = agentState(agentId)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  const queue = lane(agentId)
+  queue.paused = paused || undefined
+  syncLane(agentId)
+  if (!paused) {
+    run(agentId)
+  }
+  return { paused: Boolean(queue.paused), queuedCount: queue.pending.length }
+}
+
+// Drop one queued message (or all when messageId is omitted / "*") from a seat's lane.
+export function dropQueuedMessage(agentId: string, messageId?: string) {
+  const agent = agentState(agentId)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  const queue = lane(agentId)
+  const before = queue.pending.length
+  if (!messageId || messageId === "*") {
+    const ids = queue.pending.map((item) => item.id)
+    if (ids.length > 0) queue.dropped = [...new Set([...(queue.dropped ?? []), ...ids])].slice(-200)
+    note([...ids, ...(queue.carryIds ?? [])], agentId, "dropped")
+    queue.carryIds = undefined
+    queue.pending = []
+    queue.carry = undefined
+    queue.trigger = undefined
+    queue.hops = 0
+    clearRetry(queue)
+    queue.retries = undefined
+  } else {
+    const had = queue.pending.some((item) => item.id === messageId)
+    queue.pending = queue.pending.filter((item) => item.id !== messageId)
+    if (had) {
+      queue.dropped = [...new Set([...(queue.dropped ?? []), messageId])].slice(-200)
+      note([messageId], agentId, "dropped")
+    }
+    // One of the messages a failed wake will be tried again with: out of it;
+    // with none left, no more tries.
+    if (queue.carryIds?.includes(messageId)) {
+      queue.carryIds = queue.carryIds.filter((id) => id !== messageId)
+      queue.dropped = [...new Set([...(queue.dropped ?? []), messageId])].slice(-200)
+      note([messageId], agentId, "dropped")
+      if (queue.carryIds.length === 0 && queue.retryAt) {
+        queue.carryIds = undefined
+        queue.carry = undefined
+        clearRetry(queue)
+        queue.retries = undefined
+      }
+    }
+    if (queue.trigger === messageId) queue.trigger = queue.pending.at(-1)?.id
+  }
+  syncLane(agentId)
+  return { dropped: before - queue.pending.length, queuedCount: queue.pending.length }
+}
+
+// Messages that call a seat while it is in a reply run wait in its lane for
+// the next run. A run that can take them now asks here: Claude Code's hook
+// after every tool call (scripts/bench-hook.mjs, by BENCH_RUN_KEY), or any
+// seat's bench bridge after one of its tools (by seat). They are handed over
+// with what else came in since, marked on the page, and wake nobody later.
+// The seat whose current run holds this key (BENCH_RUN_KEY). A woken Codex
+// turn (scripts/codex-app.mjs) has no seat token, only this, and asks the
+// room's permission cards with it (app/api/v1/permit).
+export function seatOfRunKey(key: string) {
+  for (const [id, item] of lanesMap()) if (item.key === key && item.running) return id
+  return null
+}
+
+export function takeQueued(by: { key?: string; agentId?: string }) {
+  let agentId = by.agentId
+  if (by.key) {
+    for (const [id, item] of lanesMap()) if (item.key === by.key) agentId = id
+    if (!agentId) throw new ApiError(404, "这次唤起已经结束了")
+  }
+  if (!agentId) return { text: "", count: 0 }
+  const queue = lane(agentId)
+  if (queue.paused || !queue.running || !queue.key || !queue.project || queue.pending.length === 0) {
+    return { text: "", count: 0 }
+  }
+  const items = queue.pending
+  const log = queue.log
+  const droppedSet = queue.dropped ? new Set(queue.dropped) : undefined
+  const text = inProject(queue.project, () => {
+    const seen = catchUp(agentId, CATCH_UP_CHARS, droppedSet)
+    const ids = items.map((item: { id: string }) => item.id)
+    markReached(ids, agentId)
+    note(ids, agentId, "picked", { runId: log?.id, note: "干活中途送到" })
+    queue.calls = [...(queue.calls ?? []), ...ids]
+    return seen.text || items.map((item: { line: string }) => item.line).join("\n\n")
+  })
+  queue.dropped = undefined
+  queue.pending = []
+  queue.trigger = undefined
+  queue.midHop = Math.max(queue.midHop ?? 0, queue.hops)
+  queue.hops = 0
+  syncLane(agentId)
+  if (log) {
+    putStep(log, {
+      id: `mid-${Date.now()}`,
+      at: Date.now(),
+      kind: "note",
+      title: `干活中途收到 ${items.length} 条叫它的新消息，已经送进这一轮`,
+      output: text,
+      state: "done",
+    })
+  }
+  return {
+    count: items.length,
+    text: `【并坐转来的新消息：你这轮还没做完，又有人找你】\n${text}\n\n（★ 是在叫你的。手上的事别丢，先判断它要不要你马上改方向：要停就停、要改就改，不急的做完再说。最后的回答里一并回应这些消息；回答还是挂在最早叫你的那条下面，要单独回某条就用 bench_say 的 replyTo 填它的 id。）`,
+  }
 }
 
 // The user picked this seat to write the room summary.
@@ -571,52 +1822,411 @@ export function requestSummary(agentId: string) {
     throw new ApiError(409, `${writer?.name ?? "有人"}正在写摘要`)
   }
   lane(agentId).summary = true
+  syncLane(agentId)
   run(agentId)
   return snapshot()
 }
 
+// How far down a relay each seat was last called: the hop of the latest
+// message that called it. Whatever a seat says next, by its stdout answer,
+// bench_say in the middle of a run, a handoff, or from a session the room
+// didn't wake (a wait loop, its own window), is one hop further. So every way
+// two agents can keep @-ing each other is counted, and the user speaking puts
+// it back to the start. Nothing is capped on it any more (see wake).
+function calledAt() {
+  return (g().__benchCalledHop ??= new Map())
+}
+
+function hopOf(message: Message) {
+  const known = hops().get(message.id)
+  if (known !== undefined) return known
+  if (message.authorId === "human") return 0
+  const called = calledAt().get(message.authorId)
+  return called === undefined ? 0 : called + 1
+}
+
 function wake(message: Message) {
   if (message.kind === "system") return
-  const hop = hops().get(message.id) ?? 0
+  // Said outside any wake (its wait loop, its terminal, its own window): what
+  // it took there has its answer.
+  if (message.authorId !== "human" && !message.runId) {
+    try {
+      settleCalls(message.authorId)
+    } catch (error) {
+      console.error(error)
+    }
+  }
+  const hop = hopOf(message)
   const fromHuman = message.authorId === "human"
-  // Someone ended the round: agents' messages wake nobody until the user speaks.
-  if (!fromHuman && relayClosed()) return
+  // 【本轮结束】 needs nothing here: that message mentions nobody, so it wakes
+  // nobody, and it stops only its own line. It used to close every agent-to-
+  // agent line in the project until the user spoke, which silently dropped
+  // mentions that had nothing to do with it.
   for (const agent of summonCandidates(message)) {
     // Between agents only an explicit @ or a handoff wakes someone.
     if (!fromHuman && !message.mentions.includes(agent.id) && message.handoff?.toId !== agent.id) {
       continue
     }
-    if (hop >= MAX_HOPS) {
-      if (cooled("relay-cap", NOTE_GAP_MS)) {
-        postSystem(`agent 之间已经自动接力 ${MAX_HOPS} 轮，先停下，等 Orion 发话再继续`)
-      }
-      continue
-    }
+    // No cap on agents relaying to each other (the user's call, 2026-11-11):
+    // a line stops when a seat ends it (【本轮结束】 / end: true, which
+    // mentions nobody) or the user steps in. The hop is still kept per seat.
+    calledAt().set(agent.id, hop)
     // A seat on standby picks the message up from its own wait loop; waking it
     // with a command would start a second run on the same session.
-    if (isStandby(agent.id)) continue
-    if (!agent.agentName || !agent.session) {
-      if (cooled(`${agent.id}:session`, NOTE_GAP_MS)) {
-        postSystem(`${agent.name} 被点到了，但还没报 agent 和 uuid，叫不醒`)
+    if (isStandby(agent.id)) {
+      // Blocked in the wait now: it has the message already. Between two
+      // waits, say so, or the room looks like it ignored the mention; and if
+      // the loop turns out to be gone without taking it, wake it after all.
+      if (!isWaiting(agent.id)) {
+        if (cooled(`${agent.id}:standby`, NOTE_GAP_MS)) {
+          postSystem(shortSys(`${agent.name} 正忙，消息排队等它取`))
+        }
+        note([message.id], agent.id, "held")
+        watchStandby(agent.id, message, hop)
+      } else {
+        note([message.id], agent.id, "picked", { note: "它守着房间，当场取走" })
       }
       continue
     }
-    if (!adapterFor(agent.agentName)) {
-      if (cooled(`${agent.id}:config`, NOTE_GAP_MS)) {
-        postSystem(`${agent.name} 被点到了，还没有 ${agent.agentName} 的唤起命令`)
-      }
-      continue
+    enqueue(agent, message, hop)
+  }
+}
+
+// Queue a message for a seat and wake it, or say why it can't be woken.
+function enqueue(agent: { id: string; name: string; agentName?: string; session?: string }, message: Message, hop: number) {
+  if (!agent.agentName || !agent.session) {
+    if (cooled(`${agent.id}:session`, NOTE_GAP_MS)) {
+      postSystem(shortSys(`${agent.name} 未报会话 id，叫不醒`))
     }
+    note([message.id], agent.id, "failed", { note: "还没报会话，叫不醒" })
+    return
+  }
+  if (!adapterFor(agent.agentName)) {
+    if (cooled(`${agent.id}:config`, NOTE_GAP_MS)) {
+      postSystem(shortSys(`${agent.name} 缺少 ${agent.agentName} 唤起命令`))
+    }
+    note([message.id], agent.id, "failed", { note: `没有 ${agent.agentName} 的唤起命令` })
+    return
+  }
+  const queue = lane(agent.id)
+  queue.projectId = currentProject()
+  queue.pending.push({ id: message.id, line: `${message.authorName}：${withAttachments(message.text, message.attachments)}` })
+  queue.hops = Math.max(queue.hops, hop)
+  queue.trigger = message.id
+  syncLane(agent.id)
+  run(agent.id)
+  // Still in the lane: behind the run it is in, or the lane is paused.
+  if (queue.pending.some((item) => item.id === message.id)) note([message.id], agent.id, "queued")
+}
+
+// A mention held for a seat between two of its waits. Once the seat has read
+// past it, done; while it is still on standby, look again later; once it no
+// longer is (its session went away without another wait), wake it the usual
+// way so the mention isn't lost.
+const STANDBY_CHECK_MS = 30_000
+function watchStandby(agentId: string, message: Message, hop: number) {
+  const check = bindProject(() => {
+    const agent = agentState(agentId)
+    if (agent && (agent.seenSeq ?? 0) >= message.seq) note([message.id], agentId, "picked", { from: ["held"], note: "它守着房间，自己取走了" })
+    if (!agent || (agent.seenSeq ?? 0) >= message.seq) return
+    if (isStandby(agentId)) {
+      setTimeout(check, STANDBY_CHECK_MS)
+      return
+    }
+    enqueue(agent, message, hop)
+  })
+  setTimeout(check, STANDBY_CHECK_MS)
+}
+
+// After a restart: say in each project which wakes were cut off, once, so
+// the user can wake them again (the button under that note).
+function announceInterrupted() {
+  const byProject = new Map<string, Run[]>()
+  for (const item of takeUnannounced()) {
+    if (!item.project) continue
+    byProject.set(item.project, [...(byProject.get(item.project) ?? []), item])
+  }
+  for (const [project, list] of byProject) {
+    try {
+      inProject(project, () => {
+        for (const item of list) {
+          try {
+            pulseAgent(item.agentId, "idle", "被服务器重启打断了")
+          } catch {}
+        }
+        const shown = list.length === 1 ? list[0].agentName : `${list[0].agentName} 等 ${list.length} 个席位`
+        postInterrupted(
+          shortSys(`重启打断了 ${shown}，点下方重新叫醒`),
+          list.map((item) => ({
+            runId: item.id,
+            agentId: item.agentId,
+            agentName: item.agentName,
+            purpose: item.purpose,
+            replyTo: item.replyTo,
+          })),
+        )
+      })
+    } catch {
+      // The project is gone.
+    }
+  }
+}
+
+// After a restart: every call that was on its way is checked against what the
+// room still holds. Queued ones are in the lanes (they are saved); a running
+// wake is gone with the old process, and so is a wait loop's watch. What has
+// nothing behind it any more is marked cut, not left looking under way.
+function settleOpenCalls() {
+  for (const project of listProjects()) {
+    try {
+      inProject(project.id, () => {
+        for (const { messageId, seq, call } of openCalls()) {
+          const queue = lanesMap().get(call.id)
+          if (call.state === "queued") {
+            if (queue?.pending.some((item) => item.id === messageId) || queue?.carryIds?.includes(messageId)) continue
+          } else if (call.state === "retrying") {
+            // The timer went with the old process; the messages are still in
+            // the lane, which a restart pauses, so they go when it resumes.
+            if (queue?.carry !== undefined && queue.carryIds?.includes(messageId)) {
+              note([messageId], call.id, "queued", { note: "等重试时房间重启了，恢复自动唤起后接着叫" })
+              continue
+            }
+          } else if (call.state === "held") {
+            if (isStandby(call.id)) continue
+            if ((agentState(call.id)?.seenSeq ?? 0) >= seq) {
+              note([messageId], call.id, "picked", { note: "它守着房间，自己取走了" })
+              continue
+            }
+          } else if (call.runId) {
+            if (activeRun(call.id)?.id === call.runId) continue
+          } else {
+            // Taken in a wait loop or a terminal: no wake of the room's to lose.
+            continue
+          }
+          note([messageId], call.id, "cut", { note: "房间重启时断了" })
+        }
+      })
+    } catch {
+      // The project is gone.
+    }
+  }
+}
+
+// Wake a seat again with what a cut-off run was doing: one the room's restart
+// stopped, or one that ended on the usage limit.
+export function rewake(runId: string) {
+  const item = getRun(runId)
+  if (!item || !(item.interrupted || item.limited)) throw new ApiError(404, "这次唤起不是被重启或额度打断的，或者记录已经不在了")
+  if (item.resumedAt) throw new ApiError(409, `${item.agentName} 已经重新叫醒过了`)
+  if (!item.project) throw new ApiError(400, "这次唤起没记下项目，叫不回去")
+  return inProject(item.project, () => {
+    const agent = wakeable(item.agentId)
     const queue = lane(agent.id)
-    queue.pending.push(`${message.authorName}：${withAttachments(message.text, message.attachments)}`)
-    queue.hops = Math.max(queue.hops, hop)
-    queue.trigger = message.id
+    if (item.purpose === "private") {
+      if (!item.ask) throw new ApiError(400, "没记下当时单独说了什么")
+      if (queue.whisper !== undefined) throw new ApiError(409, `上一句还没交给 ${agent.name}，稍等`)
+      queue.whisper = item.ask
+    } else if (item.purpose === "summary") {
+      if (summaryJob()) throw new ApiError(409, "有人正在写摘要")
+      queue.summary = true
+    } else if (item.purpose === "compact") {
+      queue.compact = true
+    } else if (item.purpose === "goal") {
+      if (!item.ask) throw new ApiError(400, "没记下当时的目标")
+      queue.goal = item.ask
+    } else {
+      if (!item.body) throw new ApiError(400, "没记下当时在回哪些消息")
+      queue.carry = queue.carry ? `${item.body}\n\n${queue.carry}` : item.body
+      queue.trigger ??= item.replyTo
+      const back = callsOfRun(item.id)
+      queue.carryIds = [...new Set([...(queue.carryIds ?? []), ...back])]
+      note(back, agent.id, "queued", { note: "重新叫醒" })
+    }
+    markResumed(item)
+    markInterruptedResumed(item.id, item.resumedAt ?? Date.now())
+    markLimited(item.id, { state: "resumed", at: item.resumedAt ?? Date.now(), note: undefined })
+    if (item.interrupted) queue.paused = undefined
+    syncLane(agent.id)
     run(agent.id)
+    return { agent: agent.name, started: queue.running }
+  })
+}
+
+// Carry over a usage-limited run onto the seat's newly rebound AI backend and
+// wake it right away so the work continues without waiting for quota reset.
+export function resumeLimitedAfterRebind(runId: string, reboundToLabel: string) {
+  const item = getRun(runId)
+  if (!item?.limited || item.resumedAt || !item.project) return { started: false }
+  return inProject(item.project, () => {
+    clearTimeout(resumeTimers().get(runId))
+    resumeTimers().delete(runId)
+    const agent = agentState(item.agentId)
+    if (!agent) return { started: false }
+    const queue = lane(agent.id)
+    queue.projectId = item.project
+    queue.paused = undefined
+    if (item.purpose === "private" && item.ask) {
+      queue.whisper = item.ask
+    } else if (item.purpose === "summary") {
+      if (!summaryJob()) queue.summary = true
+    } else if (item.purpose === "goal" && item.ask) {
+      if (GOAL_KINDS.includes(agent.agentName ?? "")) queue.goal = item.ask
+      else queue.carry = queue.carry ? `【原持续目标】${item.ask}\n\n${queue.carry}` : `【原持续目标】${item.ask}`
+    } else if (item.body) {
+      queue.carry = queue.carry ? `${item.body}\n\n${queue.carry}` : item.body
+      queue.trigger ??= item.replyTo
+      const back = callsOfRun(item.id)
+      queue.carryIds = [...new Set([...(queue.carryIds ?? []), ...back])]
+      note(back, agent.id, "queued", { note: "重新叫醒" })
+    }
+    setLimited(item, { resetsAt: item.limited?.resetsAt })
+    markResumed(item)
+    markLimited(item.id, {
+      state: "rebound",
+      at: item.resumedAt ?? Date.now(),
+      reboundTo: reboundToLabel,
+      note: undefined,
+    })
+    syncLane(agent.id)
+    run(agent.id)
+    return { started: queue.running }
+  })
+}
+
+// ---- After a usage limit: wake the seat again when it resets ----
+// A little after the time the client named, so the window really has reopened.
+const RESUME_MARGIN_MS = 45_000
+// A reset the room finds long past after a restart is not acted on: the user
+// has probably moved on.
+const RESUME_STALE_MS = 6 * 3600_000
+
+function resumeTimers() {
+  return (g().__benchResumeTimers ??= new Map<string, NodeJS.Timeout>())
+}
+
+function armResume(runId: string, at: number) {
+  clearTimeout(resumeTimers().get(runId))
+  const wait = Math.max(0, at - Date.now())
+  // setTimeout can't count past ~24 days; a reset is hours away.
+  resumeTimers().set(runId, setTimeout(() => fireResume(runId), Math.min(wait, 2 ** 31 - 1)))
+}
+
+function fireResume(runId: string) {
+  resumeTimers().delete(runId)
+  const item = getRun(runId)
+  if (!item?.limited?.resumeAt || item.resumedAt || !item.project) return
+  inProject(item.project, () => {
+    try {
+      rewake(runId)
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error)
+      setLimited(item, { ...item.limited, resumeAt: undefined })
+      markLimited(runId, { state: "failed", at: Date.now(), note: why })
+      postSystem(shortSys(`${item.agentName} 到点自动叫醒没成功`))
+    }
+  })
+}
+
+// What the user chose on the card: "schedule" (wake it after the reset), "now"
+// (wake it now), "cancel" (take the schedule back) or "dismiss".
+export function limitChoice(runId: string, action: string) {
+  const item = getRun(runId)
+  if (!item?.limited) throw new ApiError(404, "这次唤起没撞额度，或者记录已经不在了")
+  if (item.resumedAt) throw new ApiError(409, `${item.agentName} 已经叫醒过了`)
+  if (!item.project) throw new ApiError(400, "这次唤起没记下项目，叫不回去")
+  return inProject(item.project, () => {
+    if (action === "now") return rewake(runId)
+    if (action === "schedule") {
+      const resets = item.limited?.resetsAt
+      if (!resets) throw new ApiError(400, "没读出几点重置，不能定时；可以点「现在重试」")
+      const at = resets + RESUME_MARGIN_MS
+      setLimited(item, { resetsAt: resets, resumeAt: at })
+      markLimited(runId, { state: "scheduled", at, note: undefined })
+      armResume(runId, at)
+      return { scheduled: at }
+    }
+    if (action === "cancel" || action === "dismiss") {
+      clearTimeout(resumeTimers().get(runId))
+      resumeTimers().delete(runId)
+      setLimited(item, { resetsAt: item.limited?.resetsAt })
+      markLimited(runId, { state: action === "cancel" ? "open" : "dismissed", at: undefined })
+      return { ok: true }
+    }
+    throw new ApiError(400, "action 只能是 schedule、now、cancel 或 dismiss")
+  })
+}
+
+// After a restart: the timers are gone, set the ones still owed.
+function rearmResumes() {
+  for (const item of pendingResumes()) {
+    const at = item.limited?.resumeAt
+    if (!at || !item.project) continue
+    if (Date.now() - at > RESUME_STALE_MS) {
+      setLimited(item, { resetsAt: item.limited?.resetsAt })
+      try {
+        inProject(item.project, () => markLimited(item.id, { state: "dismissed", at: undefined, note: "服务器重启时已经过了很久，没有自动继续" }))
+      } catch {}
+      continue
+    }
+    armResume(item.id, at)
+  }
+}
+
+// The user took a message back: a seat it called and that hasn't started on it
+// yet no longer will. A run already going has read it.
+export function forgetMessage(messageId: string) {
+  for (const [agentId, queue] of lanesMap()) {
+    if (queue.running) continue
+    const left = queue.pending.filter((item) => item.id !== messageId)
+    if (left.length === queue.pending.length) continue
+    queue.pending = left
+    if (queue.trigger === messageId) queue.trigger = left.at(-1)?.id
+    syncLane(agentId)
   }
 }
 
 export function ensureSummon() {
   g().__benchSummonHandler = wake
+  g().__benchCheckHandler = ({ project, taskId, at }) => {
+    try {
+      inProject(project, () => requestCheck(taskId, at))
+    } catch (error) {
+      console.error(error)
+    }
+  }
+  if (!g().__benchCheckBound) {
+    g().__benchCheckBound = true
+    // After the request for review is saved and answered.
+    onCheckWanted((wanted) => setImmediate(() => g().__benchCheckHandler?.(wanted)))
+  }
+  lanesMap()
+  if (!g().__benchTermBound) {
+    g().__benchTermBound = true
+    // What waited while the terminal was open runs now, the usual way.
+    onTerminalClosed((agentId) => {
+      try {
+        inSeat(agentId, () => run(agentId))
+      } catch {}
+    })
+  }
+  if (!g().__benchSummonAnnounced) {
+    g().__benchSummonAnnounced = true
+    settleOpenCalls()
+    abandonChecks()
+    announceInterrupted()
+    rearmResumes()
+  }
+  g().__benchGistHandler = (message) => {
+    try {
+      noteGistless(message)
+    } catch (error) {
+      console.error(error)
+    }
+  }
+  if (!g().__benchGistBound) {
+    g().__benchGistBound = true
+    onMessage((message) => setImmediate(() => g().__benchGistHandler?.(message)))
+  }
   if (g().__benchSummonBound) return
   g().__benchSummonBound = true
   // Deferred so a reply posted from stdout has its hop count recorded first.
