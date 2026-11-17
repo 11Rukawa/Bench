@@ -8,13 +8,39 @@ set -euo pipefail
 session="${1:?缺少 session id}"
 shift
 
-bin="$(command -v claude || true)"
-if [[ -z "$bin" ]]; then
-  bin="$(ls -d "$HOME"/.config/Claude/claude-code/*/*/claude 2>/dev/null | sort -V | tail -1 || true)"
+bin=/usr/local/libexec/claude-us-guard/launch
+entry=()
+if [[ -x "$bin" ]]; then
+  entry=(bench)
+else
+  bin="$(command -v claude || true)"
+  if [[ -z "$bin" ]]; then
+    bin="$(ls -d "$HOME"/.config/Claude/claude-code/*/*/claude 2>/dev/null | sort -V | tail -1 || true)"
+  fi
+  [[ -n "$bin" && -x "$bin" ]] || { echo "找不到 claude 可执行文件" >&2; exit 127; }
 fi
-if [[ -z "$bin" || ! -x "$bin" ]]; then
-  echo "找不到 claude 可执行文件" >&2
-  exit 127
+# The model the user picked for this seat in the room, if any.
+model=()
+if [[ -n "${BENCH_MODEL:-}" ]]; then
+  model=(--model "$BENCH_MODEL")
+fi
+# And how hard it thinks (low … max), if picked.
+if [[ -n "${BENCH_EFFORT:-}" ]]; then
+  model+=(--effort "$BENCH_EFFORT")
+fi
+
+# Where its context compacts by itself, if the user set one for this seat
+# (lib/context.ts). The variable beats every settings file.
+if [[ "${BENCH_COMPACT_WINDOW:-}" =~ ^[0-9]+$ ]]; then
+  export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$BENCH_COMPACT_WINDOW"
+fi
+
+# Messages that call the seat while it works reach it mid-turn: after each
+# tool call this hook asks the room for them (lib/summon.ts takeQueued).
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+hook=()
+if [[ -n "${BENCH_RUN_KEY:-}" ]]; then
+  hook=(--settings "{\"hooks\":{\"PostToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"node '$here/bench-hook.mjs'\",\"timeout\":5}]}]}}")
 fi
 
 file="$(ls "$HOME"/.claude/projects/*/"$session".jsonl 2>/dev/null | head -1 || true)"
@@ -22,7 +48,7 @@ file="$(ls "$HOME"/.claude/projects/*/"$session".jsonl 2>/dev/null | head -1 || 
 # first turn: start it under that id, in the folder the room picked for it.
 if [[ -z "$file" && -n "${BENCH_NEW_DIR:-}" ]]; then
   cd "$BENCH_NEW_DIR"
-  exec "$bin" --session-id "$session" --allowedTools mcp__bench --output-format stream-json --verbose -p "$@"
+  exec "$bin" "${entry[@]}" --session-id "$session" "${model[@]}" "${hook[@]}" --allowedTools mcp__bench --disallowedTools AskUserQuestion --permission-prompt-tool mcp__bench__bench_permit --output-format stream-json --verbose -p "$@"
 fi
 if [[ -z "$file" ]]; then
   echo "找不到 Claude Code 会话 $session" >&2
@@ -73,5 +99,9 @@ case "$mode" in
   acceptEdits|auto|plan|dontAsk) perm=(--permission-mode "$mode") ;;
 esac
 
+# Nobody is at a woken turn's terminal to answer AskUserQuestion: it is turned
+# off, and the turn asks the user through bench_ask, which the page shows.
+# Permission prompts go the same way: bench_permit puts each on the page and
+# waits for the user's allow or deny (lib/permits.ts).
 # stream-json: one event per line, which the room turns into the 「过程」 panel.
-exec "$bin" --resume "$session" "${perm[@]}" --allowedTools mcp__bench --output-format stream-json --verbose -p "$@"
+exec "$bin" "${entry[@]}" --resume "$session" "${perm[@]}" "${model[@]}" "${hook[@]}" --allowedTools mcp__bench --disallowedTools AskUserQuestion --permission-prompt-tool mcp__bench__bench_permit --output-format stream-json --verbose -p "$@"
