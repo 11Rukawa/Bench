@@ -1,30 +1,79 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { randomBytes } from "node:crypto"
 import { EventEmitter } from "node:events"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 
 import { hasAdapter } from "@/lib/adapters"
+import {
+  dbCountMessages,
+  dbCountOpenAsks,
+  dbDeleteProject,
+  dbDeleteSeat,
+  dbFindMessageByRunField,
+  dbGetMessage,
+  dbGetMeta,
+  dbLoadMessagesAfter,
+  dbLoadOpenAsks,
+  dbLoadProjects,
+  dbLoadRecentMessages,
+  dbLoadSeats,
+  dbLoadTalkAfter,
+  dbLoadTasks,
+  dbOpenAskAuthorIds,
+  dbPutMessage,
+  dbPutTask,
+  dbQueryMessages,
+  dbResetProjectRoom,
+  dbRewriteMessages,
+  dbSaveProject,
+  dbSaveRoomHeader,
+  dbSetMeta,
+  dbSyncSeats,
+  inTransaction,
+  seatMarkdownPath,
+  writeSeatMarkdown,
+} from "@/lib/db"
+import { readLaneSnapshot } from "@/lib/lane-state"
+import { mediaKind } from "@/lib/media"
 import { ApiError, asRecord, asString } from "@/lib/http"
+import { hasFull, permitsFor } from "@/lib/permits"
+import { enqueuePushEvent } from "@/lib/push"
 import { activeRun } from "@/lib/runs"
-import { liveStatus } from "@/lib/status"
-import { mentionedAgentIds, mentionPattern, namedAgentIds, withAttachments } from "@/lib/text"
+import { seatState } from "@/lib/status"
+import { owedTasks, owesOf } from "@/lib/owes"
+import { terminalOpen } from "@/lib/terminal-state"
+import { awaitingReview, isReviewStep } from "@/lib/review"
+import { gistOf, mentionedAgentIds, mentionPattern, namedAgentIds, withAttachments } from "@/lib/text"
 import type {
+  Ask,
+  AskOption,
   Actor,
   Attachment,
+  Call,
+  CallState,
+  InterruptedRun,
+  LimitedRun,
   AgentStatus,
   Message,
+  MessageGist,
   Project,
+  ProjectEnd,
   ProjectInfo,
   PublicAgent,
+  PublicSeatBinding,
   RoomSnapshot,
   RoomSummary,
+  SeatBinding,
+  SeatProfile,
   Task,
   TaskStatus,
   TaskStep,
   TaskStepState,
+  TaskCheck,
 } from "@/lib/types"
+import { mergeFlowSummaries, splitFlowSummaries } from "@/lib/flow-summary"
 
 const STALE_MS = 40_000
 const COLORS = [
@@ -45,15 +94,39 @@ const TASK_STATUSES = new Set<TaskStatus>(["open", "doing", "blocked", "done"])
 const STEP_STATES = new Set<TaskStepState>(["todo", "doing", "done"])
 const STEP_ACTION: Record<TaskStepState, string> = { todo: "退回", doing: "开始", done: "做完" }
 const MAX_STEPS = 30
+const HOT_MESSAGES = 400
+const SNAPSHOT_DONE_TASKS = 200
+const MAX_PERSONA_CHARS = 2_000
+const MAX_MEMORY_CHARS = 4_000
 // How much talk a woken seat is handed at most (about 100 messages). Once this
 // much has piled up since the last summary, the room suggests writing one.
 export const CATCH_UP_CHARS = 10_000
 // What a summary writer is handed: the last summary plus up to this much talk.
 const SUMMARY_SOURCE_CHARS = 40_000
 
-type Agent = Omit<PublicAgent, "hasSession" | "callable" | "standby" | "status" | "agentName"> & {
+type Agent = Omit<
+  PublicAgent,
+  | "hasSession"
+  | "callable"
+  | "standby"
+  | "status"
+  | "agentName"
+  | "queuedCount"
+  | "queuePaused"
+  | "queuedItems"
+  | "retry"
+  | "hasProfile"
+  | "previousBindings"
+  | "unsure"
+  | "owes"
+> & {
   token: string
   status: AgentStatus
+  // When `status` was last said, by the seat or by the room for it.
+  statusAt?: number
+  // When a wake of it last ended well: calls that failed before then have
+  // been made up for (its next wake hands it everything it has not read).
+  wokeAt?: number
   agentName?: string
   session?: string
   // The last message seq this seat has been shown, by its inbox or a wake.
@@ -62,15 +135,36 @@ type Agent = Omit<PublicAgent, "hasSession" | "callable" | "standby" | "status" 
   // has not been woken yet (its session only exists after the first wake).
   workdir?: string
   fresh?: boolean
+  // The user chose to let it do anything whenever it is woken (「默认开启
+  // 全部权限」 when it was made, or its seat menu): permission prompts and
+  // bench_elevate pass without asking (lib/permits.ts).
+  autoFull?: boolean
+  // This project's checker (「请验收时先复验」, the project settings): woken
+  // to check a task when its owner asks for review. One per project.
+  checker?: boolean
+  // This project's summary seat (「谁来补摘要句」, the project settings):
+  // woken with batches of long replies the rules found no gist in, to write
+  // one line for each (lib/summon.ts). One per project.
+  gister?: boolean
   // Names it had before, newest first: an @ to one still reaches it, unless
   // another seat has taken that name since.
   formerNames?: string[]
+  // Portable persona & long-term memory decoupled from the underlying client session.
+  profile?: SeatProfile
+  profileDirty?: boolean
+  reboundFrom?: { agentName: string; model: string; runId?: string }
+  previousBindings?: SeatBinding[]
+  // The house rules a wake ends with were last given whole to this session:
+  // which version (sig), when, and how many short reminders since
+  // (lib/summon.ts rulesFor).
+  rulesGiven?: { sig: string; at: number; session?: string; shorts: number }
 }
 
 type State = {
   rev: number
   seq: number
   agents: Agent[]
+  // Hot window of the latest HOT_MESSAGES; full history lives in SQLite.
   messages: Message[]
   tasks: Task[]
   summary?: RoomSummary
@@ -90,13 +184,22 @@ type Room = {
   // to them through the loop instead of waking them with a command.
   waiting?: Map<string, number>
   standby?: Map<string, number>
+  // Questions whose asker is blocked in bench_ask right now: the answer goes
+  // back through that call, so it must not also wake the asker.
+  asking?: Set<string>
   // The seat writing a summary, and the seq its material ends at.
-  summaryJob?: { agentId: string; upToSeq: number }
+  summaryJob?: { agentId: string; upToSeq: number; flowsAt?: Record<string, number> }
 }
 
-type ProjectRecord = { id: string; name: string; dir?: string; createdAt: number }
+type ProjectRecord = { id: string; name: string; dir?: string; front?: true; createdAt: number }
+
+function orderProjects(list: ProjectRecord[]): ProjectRecord[] {
+  return [...list.filter((item) => item.front), ...list.filter((item) => !item.front)]
+}
 
 type Runtime = {
+  dbBacked?: boolean
+  dataPath?: string
   projects: ProjectRecord[]
   rooms: Map<string, Room>
   bus: EventEmitter
@@ -112,71 +215,66 @@ function emptyState(): State {
   return { rev: 0, seq: 0, agents: [], messages: [], tasks: [] }
 }
 
-function dataDir() {
-  return path.join(process.cwd(), "data")
-}
-
-function projectsFile() {
-  return path.join(dataDir(), "projects.json")
-}
-
-function roomFile(id: string) {
-  return path.join(dataDir(), "projects", `${id}.json`)
-}
-
-function load(file: string): State {
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<State>
-    if (!parsed || !Array.isArray(parsed.agents) || !Array.isArray(parsed.messages)) {
-      return emptyState()
-    }
-    return {
-      rev: typeof parsed.rev === "number" ? parsed.rev : 0,
-      seq: typeof parsed.seq === "number" ? parsed.seq : 0,
-      agents: parsed.agents as Agent[],
-      messages: parsed.messages,
-      tasks: Array.isArray(parsed.tasks) ? (parsed.tasks as Task[]) : [],
-      summary: parsed.summary,
-      summarySkipSeq: parsed.summarySkipSeq,
-    }
-  } catch {
-    return emptyState()
+function loadRoomFromDb(row: ReturnType<typeof dbLoadProjects>[number], prev?: Room): Room {
+  let summary: RoomSummary | undefined
+  if (row.summaryJson) {
+    try {
+      summary = JSON.parse(row.summaryJson) as RoomSummary
+    } catch {}
   }
-}
-
-function writeJson(file: string, data: unknown) {
-  mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = `${file}.tmp`
-  writeFileSync(tmp, JSON.stringify(data, null, 2))
-  renameSync(tmp, file)
-}
-
-// The projects, and each one's room. A room saved before there were projects
-// (data/room.json) becomes the first project, 「默认项目」.
-function loadProjects(): ProjectRecord[] {
-  try {
-    const parsed = JSON.parse(readFileSync(projectsFile(), "utf8")) as { projects?: ProjectRecord[] }
-    if (Array.isArray(parsed.projects)) return parsed.projects
-  } catch {}
-  const first: ProjectRecord = { id: uid("p"), name: "默认项目", createdAt: Date.now() }
-  const old = path.join(dataDir(), "room.json")
-  if (existsSync(old)) {
-    writeJson(roomFile(first.id), load(old))
-    renameSync(old, `${old}.before-projects`)
+  const agents = dbLoadSeats<Agent>(row.id)
+  return {
+    id: row.id,
+    state: {
+      rev: row.rev,
+      seq: row.seq,
+      agents,
+      messages: dbLoadRecentMessages(row.id, HOT_MESSAGES),
+      tasks: dbLoadTasks(row.id),
+      summary,
+      summarySkipSeq: row.summarySkipSeq ?? undefined,
+      relayClosed: row.relayClosed || undefined,
+    },
+    waiting: prev?.waiting,
+    standby: prev?.standby,
+    asking: prev?.asking,
+    summaryJob: prev?.summaryJob,
   }
-  writeJson(projectsFile(), { projects: [first] })
-  return [first]
 }
 
 function runtime(): Runtime {
-  if (!globalStore.__benchRooms) {
-    const bus = new EventEmitter()
+  const currentDataPath = process.env.BENCH_DATA_DIR || ""
+  const prev = globalStore.__benchRooms
+  if (!prev || !prev.dbBacked || prev.dataPath !== currentDataPath) {
+    const bus = prev?.bus ?? new EventEmitter()
     bus.setMaxListeners(200)
-    const projects = loadProjects()
-    const rooms = new Map(projects.map((project) => [project.id, { id: project.id, state: load(roomFile(project.id)) }]))
-    globalStore.__benchRooms = { projects, rooms, bus, scope: new AsyncLocalStorage() }
+    const scope = prev?.scope ?? new AsyncLocalStorage<string>()
+    let rows = dbLoadProjects()
+    if (rows.length === 0) {
+      const first: ProjectRecord = { id: uid("p"), name: "默认项目", createdAt: Date.now() }
+      dbSaveProject(first, 0, emptyState())
+      rows = dbLoadProjects()
+    }
+    let seenFront = false
+    const projects: ProjectRecord[] = orderProjects(
+      rows.map((r) => {
+        const isFront = Boolean(r.front && !seenFront)
+        if (isFront) seenFront = true
+        return {
+          id: r.id,
+          name: r.name,
+          dir: r.dir,
+          ...(isFront ? { front: true as const } : {}),
+          createdAt: r.createdAt,
+        }
+      }),
+    )
+    const rooms = new Map(rows.map((r) => [r.id, loadRoomFromDb(r, prev?.rooms.get(r.id))]))
+    const next: Runtime = { dbBacked: true, dataPath: currentDataPath, projects, rooms, bus, scope }
+    globalStore.__benchRooms = next
+    return next
   }
-  return globalStore.__benchRooms
+  return prev
 }
 
 // The room the running code acts on.
@@ -211,6 +309,93 @@ export function inProject<T>(id: string, fn: () => T): T {
 }
 
 // The project a seat sits in. Seat ids are unique across projects.
+// Whether a seat always has full permission (any project; lib/permits.ts).
+export function autoFullOf(agentId: string) {
+  const id = projectOfSeat(agentId)
+  if (!id) return false
+  return runtime().scope.run(id, () => Boolean(findAgent(agentId)?.autoFull))
+}
+
+// From the seat menu: always full permission when woken, or ask again.
+export function setAutoFull(agentId: string, on: boolean) {
+  const agent = findAgent(agentId)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  if (on) agent.autoFull = true
+  else delete agent.autoFull
+  commit()
+  return present(agent, Date.now())
+}
+
+// The project settings' 「请验收时先复验」: this seat checks tasks before the
+// user signs them off (lib/summon.ts checkTask), or nobody does. One per
+// project: choosing a seat clears the one before.
+export function setChecker(agentId: string, on: boolean) {
+  const agent = findAgent(agentId)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  for (const other of room().state.agents) if (other.id !== agent.id) delete other.checker
+  if (on) agent.checker = true
+  else delete agent.checker
+  commit()
+  return present(agent, Date.now())
+}
+
+// The project settings' 「谁来补摘要句」: this seat writes the one-line gist
+// of long replies the rules could not take one from, or nobody does. One per
+// project, like the checker.
+export function setGister(agentId: string, on: boolean) {
+  const agent = findAgent(agentId)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  for (const other of room().state.agents) if (other.id !== agent.id) delete other.gister
+  if (on) agent.gister = true
+  else delete agent.gister
+  commit()
+  return present(agent, Date.now())
+}
+
+// The seat that writes gists here, if any.
+export function gisterSeat() {
+  return room().state.agents.find((agent) => agent.gister) ?? null
+}
+
+// A gist written for a message after it was posted (by the summary seat).
+// Not over one the author's own first line gave, nor on a recalled message.
+export function setMessageGist(messageId: string, gist: MessageGist) {
+  const current = room()
+  const hot = current.state.messages.find((item) => item.id === messageId)
+  const target = hot ?? dbGetMessage(current.id, messageId)
+  if (!target || target.recalled || target.gist?.by === "author") return false
+  target.gist = gist
+  dbPutMessage(current.id, target)
+  bumpRev()
+  commit()
+  return true
+}
+
+// The seat that checks tasks here, if any.
+export function checkerSeat() {
+  return room().state.agents.find((agent) => agent.checker) ?? null
+}
+
+// Where a task's check stands (lib/summon.ts moves it along). Only the check
+// it was started as: a newer request for review has its own.
+export function setTaskCheck(taskId: string, at: number, check: Partial<TaskCheck>) {
+  const current = room()
+  const task = current.state.tasks.find((item) => item.id === taskId)
+  if (!task?.check || task.check.at !== at) return null
+  task.check = { ...task.check, ...check, at }
+  task.updatedAt = Date.now()
+  dbPutTask(current.id, task)
+  commit()
+  return task
+}
+
+// A request for review the checker should look at: lib/summon.ts takes it.
+export function onCheckWanted(listener: (wanted: { project: string; taskId: string; at: number }) => void) {
+  const bus = runtime().bus
+  bus.on("check", listener)
+  return () => bus.off("check", listener)
+}
+
 export function projectOfSeat(agentId: string) {
   for (const [id, item] of runtime().rooms) if (item.state.agents.some((agent) => agent.id === agentId)) return id
   return undefined
@@ -230,6 +415,8 @@ export function inRequest<T>(input: { agentId?: unknown; project?: unknown }, fn
   if (named) return inProject(findProject(named).id, fn)
   const all = runtime().projects
   if (all.length === 1) return inProject(all[0].id, fn)
+  const regular = all.filter((item) => !item.front)
+  if (regular.length === 1) return inProject(regular[0].id, fn)
   throw new ApiError(400, `没指明是哪个项目（有：${all.map((item) => item.name).join("、")}）`)
 }
 
@@ -241,69 +428,284 @@ function findProject(ref: string) {
   return found
 }
 
+export function resolveProjectInfo(ref: string): ProjectInfo {
+  return projectInfo(findProject(ref).id)
+}
+
 function projectInfo(id: string): ProjectInfo {
   const found = runtime().projects.find((item) => item.id === id)
   if (!found) throw new ApiError(404, "没有这个项目")
-  return { id: found.id, name: found.name, dir: found.dir, createdAt: found.createdAt }
+  return {
+    id: found.id,
+    name: found.name,
+    dir: found.dir,
+    ...(found.front ? { front: true as const } : {}),
+    createdAt: found.createdAt,
+  }
+}
+
+export function projectNameOf(id: string): string | null {
+  return runtime().projects.find((item) => item.id === id)?.name ?? null
+}
+
+function isMessageNotRecalledInProject(projectId: string, messageId: string): boolean {
+  const r = runtime().rooms.get(projectId)
+  if (!r) return false
+  const msg = r.state.messages.find((item) => item.id === messageId) ?? dbGetMessage(projectId, messageId)
+  return Boolean(msg && !msg.recalled)
+}
+
+function isAskStillOpenInProject(projectId: string, messageId: string): boolean {
+  const r = runtime().rooms.get(projectId)
+  if (!r) return false
+  const msg = r.state.messages.find((item) => item.id === messageId) ?? dbGetMessage(projectId, messageId)
+  return Boolean(msg && !msg.recalled && msg.ask?.state === "open")
+}
+
+function isTaskStillWaitingReviewInProject(projectId: string, taskId: string): boolean {
+  const r = runtime().rooms.get(projectId)
+  if (!r) return false
+  const t = r.state.tasks.find((item) => item.id === taskId)
+  return Boolean(t && awaitingReview(t))
 }
 
 function saveProjects() {
-  writeJson(projectsFile(), { projects: runtime().projects })
-  runtime().bus.emit("projects")
+  const rt = runtime()
+  rt.projects = orderProjects(rt.projects)
+  inTransaction(() => {
+    for (let i = 0; i < rt.projects.length; i++) {
+      const p = rt.projects[i]
+      const r = rt.rooms.get(p.id)
+      dbSaveProject(p, i, r?.state ?? emptyState())
+    }
+  })
+  rt.bus.emit("projects")
+}
+
+// The user's name in the room, one for every project, kept in SQLite meta.
+// Before there was a setting it was always Orion: a room that already has
+// the user's messages goes on with the name they were said under.
+const userStore = globalThis as typeof globalThis & { __benchUserName?: string; __benchUserDataPath?: string }
+
+export function userName(): string {
+  const currentDataPath = process.env.BENCH_DATA_DIR || ""
+  if (userStore.__benchUserName && userStore.__benchUserDataPath === currentDataPath) {
+    return userStore.__benchUserName
+  }
+  let name = dbGetMeta("user_name")
+  if (!name) {
+    for (const current of runtime().rooms.values()) {
+      name ??= current.state.messages.findLast((message) => message.authorId === "human")?.authorName
+    }
+  }
+  userStore.__benchUserName = name || "Orion"
+  userStore.__benchUserDataPath = currentDataPath
+  return userStore.__benchUserName
+}
+
+// The to-dos a seat still owes, by the same test as 「停着 · 还欠」 (lib/owes.ts).
+export function tasksOwedBy(seatId: string) {
+  return owedTasks(seatId, room().state.tasks)
+}
+
+// Wakes that failed on the network are tried again by themselves
+// (lib/netfail.ts, lib/summon.ts). On unless the user turned it off; one
+// setting for every project, kept in SQLite meta.
+export function netRetry(): boolean {
+  return dbGetMeta("net_retry") !== "off"
+}
+
+export function setNetRetry(on: unknown) {
+  if (typeof on !== "boolean") throw new ApiError(400, "on 要填 true 或 false")
+  dbSetMeta("net_retry", on ? "on" : "off")
+  refreshRooms()
+  return { on }
+}
+
+// A new name for the user. What they said, the tasks they own and what they
+// did on tasks now read with it, in every project (including full SQLite history).
+export function setUserName(input: unknown) {
+  const name = asString(input)?.trim()
+  checkName(name)
+  const old = userName()
+  if (name === old) return { name }
+  const rt = runtime()
+  for (const current of rt.rooms.values()) {
+    if (current.state.agents.some((agent) => agent.name === name)) {
+      throw new ApiError(409, `「${name}」已经是一个 AI 席位的名字，换一个，免得 @ 分不清`)
+    }
+  }
+  inTransaction(() => {
+    for (const current of rt.rooms.values()) {
+      const state = current.state
+      let touched = false
+      for (const message of state.messages) {
+        if (message.authorId === "human" && message.authorName !== name) {
+          message.authorName = name
+          touched = true
+        }
+      }
+      dbRewriteMessages(current.id, (message) => {
+        if (message.authorId === "human" && message.authorName !== name) {
+          message.authorName = name
+          touched = true
+          return true
+        }
+        return false
+      })
+      for (const task of state.tasks) {
+        let taskTouched = false
+        if (task.ownerId === "human") {
+          task.ownerName = name
+          taskTouched = true
+        }
+        if (task.review?.by === old) {
+          task.review.by = name
+          taskTouched = true
+        }
+        for (const item of [...task.history, ...(task.steps ?? [])]) {
+          if ("actor" in item && item.actor === old) item.actor = name
+          else if ("by" in item && item.by === old) item.by = name
+          else continue
+          taskTouched = true
+        }
+        if (taskTouched) {
+          touched = true
+          dbPutTask(current.id, task)
+        }
+      }
+      if (touched) {
+        state.rev += 1
+        dbSaveRoomHeader(current.id, state)
+        rt.bus.emit("room", current.id)
+      }
+    }
+    dbSetMeta("user_name", name)
+  })
+  userStore.__benchUserName = name
+  userStore.__benchUserDataPath = process.env.BENCH_DATA_DIR || ""
+  return { name }
 }
 
 export function listProjects(): Project[] {
   const now = Date.now()
-  return runtime().projects.map((item) =>
+  return orderProjects(runtime().projects).map((item) =>
     inProject(item.id, () => {
       const state = room().state
       const seats = state.agents.map((agent) => present(agent, now))
+      const asking = new Set([
+        ...permitsFor(item.id).map((permit) => permit.agentId),
+        ...dbOpenAskAuthorIds(item.id),
+      ])
+      const review = new Set(state.tasks.filter(awaitingReview).flatMap((task) => (task.ownerId ? [task.ownerId] : [])))
+      const spoke = new Map<string, number>()
+      for (const message of state.messages) if (message.kind !== "system") spoke.set(message.authorId, message.createdAt)
+      const rank = (agent: PublicAgent) => (agent.status === "working" ? 0 : asking.has(agent.id) ? 1 : 2)
+      const bench = [...seats]
+        .sort((a, b) => rank(a) - rank(b) || (spoke.get(b.id) ?? b.createdAt) - (spoke.get(a.id) ?? a.createdAt))
+        .slice(0, 3)
+        // Who gets a place goes by what they're doing; where they sit goes by
+        // when they joined, so seats don't swap places as statuses change.
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .map((agent) => ({
+          id: agent.id,
+          name: agent.name,
+          color: agent.color,
+          agentName: agent.agentName,
+          model: agent.model,
+          demo: agent.demo,
+          status: agent.status,
+          waiting: asking.has(agent.id),
+          review: review.has(agent.id),
+          saidAt: spoke.get(agent.id),
+        }))
       return {
         ...projectInfo(item.id),
         seats: seats.length,
         online: seats.filter((agent) => agent.status !== "offline").length,
         working: seats.filter((agent) => agent.status === "working").length,
         lastAt: Math.max(item.createdAt, state.messages.at(-1)?.createdAt ?? 0),
+        lastOtherAt: state.messages.findLast((message) => message.kind !== "system" && message.authorId !== "human")?.createdAt ?? 0,
+        waiting: permitsFor(item.id).length + dbCountOpenAsks(item.id) + state.tasks.filter(awaitingReview).length,
+        bench,
+        names: seats.map((agent) => agent.name),
+        lastEnd: lastEndOf(state.messages),
       }
     }),
   )
 }
 
+// The newest 「【本轮结束】」 a seat posted: the page turns a new one in a
+// project the user isn't looking at into a desktop notification.
+function lastEndOf(messages: Message[]): ProjectEnd | undefined {
+  const found = messages.findLast((message) => message.end && !message.recalled && message.authorId !== "human")
+  if (!found) return undefined
+  const text = found.text.replace(END_MARK, "").replace(/\s+/g, " ").trim()
+  return { id: found.id, at: found.createdAt, name: found.authorName, color: found.authorColor, text: text.length > 140 ? `${text.slice(0, 139)}…` : text }
+}
+
+function resolveProjectDir(rawInput: unknown, fallback?: string): string | undefined {
+  if (rawInput === undefined) return fallback
+  const raw = (asString(rawInput) ?? "").replace(/^~(?=\/|$)/, homedir())
+  if (!raw) return undefined
+  if (!path.isAbsolute(raw)) throw new ApiError(400, "目录要填完整路径，比如 /home/you/project 或 C:\\work\\project")
+  const resolved = path.resolve(raw)
+  if (!existsSync(resolved)) throw new ApiError(400, `${resolved} 不存在`)
+  return resolved
+}
+
 function projectFields(body: Record<string, unknown>, current?: ProjectRecord) {
+  const isFront = Boolean(current?.front)
   const name = body.name === undefined && current ? current.name : clip(asString(body.name) ?? "", 24)
   if (!name) throw new ApiError(400, "给项目起个名字")
   if (/[「」"\n]/.test(name)) throw new ApiError(400, "项目名里不要有引号、「」或换行")
+  if (isFront && name !== "前台") throw new ApiError(400, "前台项目的名字固定为「前台」")
+  if (!isFront && name === "前台") throw new ApiError(400, "「前台」是保留名字；开启前台请传 front: true")
   const taken = runtime().projects.find((item) => item.name.toLowerCase() === name.toLowerCase() && item.id !== current?.id)
   if (taken) throw new ApiError(409, `已经有叫「${name}」的项目了`)
-  let dir = current?.dir
-  if (body.dir !== undefined) {
-    const raw = (asString(body.dir) ?? "").replace(/^~(?=\/|$)/, homedir())
-    if (!raw) dir = undefined
-    else {
-      if (!path.isAbsolute(raw)) throw new ApiError(400, "目录要填完整路径，比如 /home/you/project")
-      const resolved = path.resolve(raw)
-      if (!existsSync(resolved)) throw new ApiError(400, `${resolved} 不存在`)
-      dir = resolved
-    }
-  }
+  const dir = resolveProjectDir(body.dir, current?.dir)
   return { name, dir }
 }
 
-export function createProject(input: unknown) {
-  const fields = projectFields(asRecord(input))
-  const record: ProjectRecord = { id: uid("p"), ...fields, createdAt: Date.now() }
+export function createProject(input: unknown): { project: ProjectInfo; existed?: true } {
+  const body = asRecord(input)
   const rt = runtime()
+  if (body.front === true) {
+    const existing = rt.projects.find((item) => item.front)
+    if (existing) return { project: projectInfo(existing.id), existed: true }
+    const nameTaken = rt.projects.find((item) => item.name === "前台")
+    if (nameTaken) throw new ApiError(409, "已经有叫「前台」的普通项目了，先给它改个名再开启前台")
+    const dir = resolveProjectDir(body.dir)
+    const record: ProjectRecord = {
+      id: uid("p"),
+      name: "前台",
+      ...(dir ? { dir } : {}),
+      front: true,
+      createdAt: Date.now(),
+    }
+    rt.projects.unshift(record)
+    rt.rooms.set(record.id, { id: record.id, state: emptyState() })
+    saveProjects()
+    return { project: projectInfo(record.id) }
+  }
+  if (body.front !== undefined && body.front !== false) {
+    throw new ApiError(400, "front 只能填 true")
+  }
+  const fields = projectFields(body)
+  const record: ProjectRecord = { id: uid("p"), ...fields, createdAt: Date.now() }
   rt.projects.push(record)
   rt.rooms.set(record.id, { id: record.id, state: emptyState() })
   saveProjects()
-  inProject(record.id, persist)
   return { project: projectInfo(record.id) }
 }
 
 export function updateProject(id: string, input: unknown) {
   const record = runtime().projects.find((item) => item.id === id)
   if (!record) throw new ApiError(404, "没有这个项目")
-  Object.assign(record, projectFields(asRecord(input), record))
+  const body = asRecord(input)
+  if (!record.front && body.front === true) throw new ApiError(400, "普通项目不能改成前台")
+  if (record.front && body.front === false) throw new ApiError(400, "前台标记不能去掉")
+  Object.assign(record, projectFields(body, record))
   saveProjects()
   inProject(id, () => {
     bumpRev()
@@ -316,12 +718,16 @@ export function updateProject(id: string, input: unknown) {
 // alone; they can join another project.
 export function deleteProject(id: string) {
   const rt = runtime()
-  if (!rt.rooms.has(id)) throw new ApiError(404, "没有这个项目")
+  const target = rt.projects.find((item) => item.id === id)
+  if (!target || !rt.rooms.has(id)) throw new ApiError(404, "没有这个项目")
   if (rt.projects.length === 1) throw new ApiError(400, "至少要留一个项目")
+  if (!target.front && rt.projects.filter((item) => !item.front && item.id !== id).length === 0) {
+    throw new ApiError(400, "至少要留一个项目")
+  }
   rt.projects = rt.projects.filter((item) => item.id !== id)
   rt.rooms.delete(id)
+  dbDeleteProject(id)
   saveProjects()
-  rmSync(roomFile(id), { force: true })
   rt.bus.emit("room", id)
   return { deleted: id }
 }
@@ -349,6 +755,8 @@ export function pickProject(input: unknown): ProjectInfo {
   }
   const all = runtime().projects
   if (all.length === 1) return projectInfo(all[0].id)
+  const regular = all.filter((item) => !item.front)
+  if (regular.length === 1) return projectInfo(regular[0].id)
   const list = all.map((item) => `「${item.name}」${item.dir ? `（${item.dir}）` : ""}`).join("、")
   // Not 409: bridges from before projects read any 409 on join as "name taken".
   throw new ApiError(
@@ -359,7 +767,10 @@ export function pickProject(input: unknown): ProjectInfo {
 
 function persist() {
   const current = room()
-  writeJson(roomFile(current.id), current.state)
+  inTransaction(() => {
+    dbSaveRoomHeader(current.id, current.state)
+    dbSyncSeats(current.id, current.state.agents)
+  })
 }
 
 function emit() {
@@ -402,17 +813,37 @@ function colorFor(name: string) {
   return COLORS[hash % COLORS.length] ?? COLORS[0]
 }
 
+function publicBindings(list: SeatBinding[] | undefined): PublicSeatBinding[] | undefined {
+  if (!list || list.length === 0) return undefined
+  return list.map(({ session: _session, ...rest }, index) => {
+    void _session
+    return { ...rest, index }
+  })
+}
+
 function present(agent: Agent, now = Date.now()): PublicAgent {
   // A seat the room has woken is working until that run ends, even through a
   // quiet stretch (a client queueing, a long command) longer than STALE_MS.
   const run = activeRun(agent.id)
+  const laneView = readLaneSnapshot(agent.id)
+  const hasProfile = Boolean(agent.profile && (agent.profile.persona.trim() || agent.profile.memory.trim()))
+  const state = seatState(
+    { status: agent.status, statusAt: agent.statusAt, lastSeenAt: agent.lastSeenAt, running: Boolean(run), ranUntil: agent.ranUntil },
+    now,
+  )
   return {
     id: agent.id,
     name: agent.name,
     model: agent.model,
+    modelPick: agent.modelPick,
+    effortPick: agent.effortPick,
+    windowPick: agent.windowPick,
+    compactPct: agent.compactPct,
     role: agent.role,
     strengths: agent.strengths,
-    status: run ? "working" : liveStatus(agent.status, agent.lastSeenAt, now),
+    status: state.status,
+    unsure: state.unsure,
+    ranUntil: agent.ranUntil,
     doing: agent.doing,
     color: agent.color,
     demo: agent.demo,
@@ -421,6 +852,19 @@ function present(agent: Agent, now = Date.now()): PublicAgent {
     callable: Boolean(agent.agentName && agent.session) && hasAdapter(agent.agentName ?? ""),
     standby: (waitingOf().get(agent.id) ?? 0) > 0,
     runId: run?.id,
+    runStartedAt: run?.startedAt,
+    stepAt: run ? (run.steps.at(-1)?.at ?? run.startedAt) : undefined,
+    fullAccess: hasFull(agent.id) || undefined,
+    autoFull: agent.autoFull || undefined,
+    checker: agent.checker || undefined,
+    gister: agent.gister || undefined,
+    terminal: terminalOpen(agent.id) || undefined,
+    queuedCount: laneView?.queuedCount || undefined,
+    queuePaused: laneView?.paused || undefined,
+    queuedItems: laneView && laneView.queuedItems.length > 0 ? laneView.queuedItems.slice(0, 20) : undefined,
+    retry: laneView?.retry,
+    hasProfile: hasProfile || undefined,
+    previousBindings: publicBindings(agent.previousBindings),
     createdAt: agent.createdAt,
     lastSeenAt: agent.lastSeenAt,
   }
@@ -445,22 +889,46 @@ function sortTasks(tasks: Task[]) {
   )
 }
 
+function snapshotTasks(tasks: Task[]): Task[] {
+  const sorted = sortTasks(tasks)
+  const active = sorted.filter((t) => t.status !== "done")
+  const done = sorted.filter((t) => t.status === "done").slice(0, SNAPSHOT_DONE_TASKS)
+  return [...active, ...done]
+}
+
 export function snapshot(): RoomSnapshot {
-  const state = room().state
+  const current = room()
+  const state = current.state
   const talk = talkSince(summaryBase())
   const chars = talk.reduce((sum, message) => sum + withAttachments(message.text, message.attachments).length, 0)
+  const firstHotSeq = state.messages[0]?.seq
+  const openAsks = firstHotSeq !== undefined && firstHotSeq > 1 ? dbLoadOpenAsks(current.id, firstHotSeq) : undefined
+  const totalMessages = dbCountMessages(current.id)
+  const seats = state.agents.map((agent) => present(agent))
+  const owed = owesOf(
+    seats.map((seat) => ({ seat, wokeAt: findAgent(seat.id)?.wokeAt })),
+    state.tasks,
+    state.messages,
+    openAsks,
+  )
+  for (const seat of seats) seat.owes = owed.get(seat.id)
   return {
-    project: projectInfo(room().id),
-    agents: sortAgents(state.agents.map((agent) => present(agent))),
+    project: projectInfo(current.id),
+    agents: sortAgents(seats),
     messages: state.messages,
-    tasks: sortTasks(state.tasks),
+    tasks: snapshotTasks(state.tasks),
+    openAsks: openAsks && openAsks.length > 0 ? openAsks : undefined,
+    totalMessages,
     seq: state.seq,
     rev: state.rev,
     summary: state.summary ?? null,
     sinceSummary: { count: talk.length, chars },
     summaryDue: chars >= CATCH_UP_CHARS,
-    summaryWriter: room().summaryJob?.agentId ?? null,
-    relayClosed: room().state.relayClosed === true,
+    summaryWriter: current.summaryJob?.agentId ?? null,
+    relayClosed: state.relayClosed === true,
+    permits: permitsFor(current.id),
+    userName: userName(),
+    netRetry: netRetry(),
   }
 }
 
@@ -470,17 +938,30 @@ function summaryBase() {
 }
 
 function talkSince(after: number) {
-  return room().state.messages.filter((message) => message.seq > after && message.kind !== "system")
+  const current = room()
+  const firstHotSeq = current.state.messages[0]?.seq
+  if (firstHotSeq !== undefined && after < firstHotSeq - 1) {
+    return dbLoadTalkAfter(current.id, after)
+  }
+  return current.state.messages.filter((message) => message.seq > after && message.kind !== "system" && !message.recalled)
 }
 
 // A message as an agent reads it: its id, so it can answer that one, and
 // what it was answering. The summary writer gets them without ids.
-function talkLine(message: Message, ids = true) {
+// `viewer`: the seat the line is for, which a verdict on its own task names as 你.
+export function talkLine(message: Message, ids = true, viewer?: string) {
   const time = new Date(message.createdAt).toTimeString().slice(0, 5)
   const head = ids ? `${time} [${message.id}] ${message.authorName}` : `${time} ${message.authorName}`
   const answer = replyOf(message)
   const hint = answer ? `（回复${ids ? ` [${answer.id}]` : ""} ${answer.authorName}：${answer.gist}）` : ""
-  return `${head}${hint}：${withAttachments(message.text, message.attachments)}`
+  return `${head}${hint}：${withAttachments(message.text, message.attachments)}${verdictNote(message, ids, viewer)}`
+}
+
+function verdictNote(message: Message, ids: boolean, viewer?: string) {
+  const owner = message.verdict?.ownerId
+  if (!owner) return ""
+  const name = owner === viewer ? "你" : (findAgent(owner)?.name ?? "已离开的席位")
+  return ids ? `（负责人：${name}，席位 ${owner}，待办 ${message.verdict?.taskId}）` : `（负责人：${name}）`
 }
 
 // One line of a message, enough to tell which one is meant.
@@ -490,29 +971,22 @@ function gist(message: Message) {
   return line.length > 30 ? `${line.slice(0, 30)}…` : line
 }
 
+function findMessageAny(id: string | undefined): Message | undefined {
+  if (!id) return undefined
+  const current = room()
+  return current.state.messages.find((item) => item.id === id) ?? dbGetMessage(current.id, id) ?? undefined
+}
+
 // The message this one answers, if it is still in the room.
 function replyOf(message: Message) {
   if (!message.replyTo) return undefined
-  const target = room().state.messages.find((item) => item.id === message.replyTo)
+  const target = findMessageAny(message.replyTo)
   return target ? { id: target.id, authorName: target.authorName, gist: gist(target) } : undefined
 }
 
 function withReply(message: Message) {
   const reply = replyOf(message)
   return reply ? { ...message, reply } : message
-}
-
-// The first message of the reply chain this one belongs to.
-function chainRoot(message: Message, byId: Map<string, Message>) {
-  let at = message
-  const seen = new Set<string>()
-  while (at.replyTo && !seen.has(at.id)) {
-    seen.add(at.id)
-    const up = byId.get(at.replyTo)
-    if (!up || up.kind === "system") break
-    at = up
-  }
-  return at.id
 }
 
 // A message as data, for an agent that wants the whole thread the way the
@@ -535,7 +1009,16 @@ function structured(message: Message) {
     replyTo: message.replyTo,
     reply: replyOf(message),
     attachments: message.attachments,
+    ask: message.ask,
+    recalled: message.recalled ? true : undefined,
     taskId: message.taskId,
+    verdict: message.verdict && {
+      taskId: message.verdict.taskId,
+      state: message.verdict.state,
+      owner: message.verdict.ownerId
+        ? { id: message.verdict.ownerId, name: findAgent(message.verdict.ownerId)?.name ?? null }
+        : null,
+    },
     handoff: message.handoff,
     end: message.end,
   }
@@ -543,40 +1026,50 @@ function structured(message: Message) {
 
 const MESSAGES_LIMIT = 200
 
-// The room's talk as data. `chain`: every message of the reply chain that
-// message is in. `about`: what a seat said, was called in, or handed on.
+// The room's talk as data, backed by full SQLite history.
+// `chain`: every message of the reply chain that message is in.
+// `about`: what a seat said, was called in, or handed on.
+// `q`: full-text / substring search across messages.
 // `before`: only messages older than that seq, to page back. Newest `limit` kept.
 export function messagesFor(input: unknown) {
   const body = asRecord(input)
   actorFrom(body)
-  const all = room().state.messages
-  let list = all
+  const current = room()
+  const singleId = asString(body.id)
+  if (singleId) {
+    const found = findMessageAny(singleId)
+    if (!found) throw new ApiError(404, "这条消息不在房间里了")
+    return { messages: [structured(found)], raw: [found], hasMore: false, roomSeq: current.state.seq }
+  }
   const chain = asString(body.chain)
-  if (chain) {
-    const byId = new Map(all.map((message) => [message.id, message]))
-    const start = byId.get(chain)
-    if (!start) throw new ApiError(404, "这条消息不在房间里了")
-    const root = chainRoot(start, byId)
-    list = all.filter((message) => message.kind !== "system" && chainRoot(message, byId) === root)
+  if (chain && !findMessageAny(chain)) {
+    throw new ApiError(404, "这条消息不在房间里了")
   }
   const about = asString(body.about)
+  let seatId: string | undefined
   if (about) {
     const seat = resolveAgent(about)
     if (!seat) throw new ApiError(404, `没有叫 ${about} 的席位`)
-    list = list.filter(
-      (message) =>
-        message.authorId === seat.id ||
-        message.mentions.includes(seat.id) ||
-        message.handoff?.fromId === seat.id ||
-        message.handoff?.toId === seat.id,
-    )
+    seatId = seat.id
   }
+  const query = asString(body.q ?? body.query)?.trim() || undefined
   const before = Number(body.before ?? 0)
-  if (Number.isFinite(before) && before > 0) list = list.filter((message) => message.seq < before)
+  const beforeSeq = Number.isFinite(before) && before > 0 ? before : undefined
   const asked = Number(body.limit ?? 50)
   const limit = Math.min(MESSAGES_LIMIT, Math.max(1, Number.isFinite(asked) ? Math.floor(asked) : 50))
-  const page = list.slice(-limit)
-  return { messages: page.map(structured), hasMore: list.length > page.length, roomSeq: room().state.seq }
+  const { messages: page, hasMore } = dbQueryMessages(current.id, {
+    chainId: chain || undefined,
+    seatId,
+    query,
+    beforeSeq,
+    limit,
+  })
+  return {
+    messages: page.map(structured),
+    raw: body.raw === true ? page : undefined,
+    hasMore,
+    roomSeq: current.state.seq,
+  }
 }
 
 function bumpRev() {
@@ -591,6 +1084,111 @@ export function refreshRooms() {
       commit()
     })
   }
+}
+
+// These messages were handed to a seat in the middle of its run.
+export function markReached(ids: string[], agentId: string) {
+  const agent = findAgent(agentId)
+  if (!agent) return
+  const current = room()
+  const at = Date.now()
+  inTransaction(() => {
+    for (const id of ids) {
+      const hot = current.state.messages.find((m) => m.id === id)
+      const target = hot ?? dbGetMessage(current.id, id)
+      if (!target) continue
+      const list = (target.reached ?? []).filter((item) => item.id !== agent.id)
+      target.reached = [...list, { id: agent.id, name: agent.name, at }]
+      dbPutMessage(current.id, target)
+    }
+  })
+  bumpRev()
+  commit()
+}
+
+// What became of these messages' call to a seat (Message.calls). `from`: only
+// where the call is now in one of these states, so a late note never
+// overwrites an outcome; `run`: only the calls that wake made.
+export function markCalls(
+  ids: string[],
+  agentId: string,
+  state: CallState,
+  extra: { runId?: string; note?: string; from?: CallState[]; run?: string } = {},
+) {
+  if (ids.length === 0) return
+  const agent = findAgent(agentId)
+  const current = room()
+  const at = Date.now()
+  let changed = false
+  inTransaction(() => {
+    for (const id of new Set(ids)) {
+      const hot = current.state.messages.find((m) => m.id === id)
+      const target = hot ?? dbGetMessage(current.id, id)
+      if (!target || target.recalled) continue
+      const before = target.calls?.find((item) => item.id === agentId)
+      if (extra.from && !(before && extra.from.includes(before.state))) continue
+      if (extra.run && before?.runId !== extra.run) continue
+      if (before?.state === state && before.note === extra.note) continue
+      const name = agent?.name ?? before?.name
+      if (!name) continue
+      const call: Call = { id: agentId, name, state, at }
+      const runId = extra.runId ?? before?.runId
+      if (runId) call.runId = runId
+      if (extra.note) call.note = clip(extra.note, 160)
+      target.calls = [...(target.calls ?? []).filter((item) => item.id !== agentId), call]
+      dbPutMessage(current.id, target)
+      changed = true
+    }
+  })
+  if (!changed) return
+  bumpRev()
+  commit()
+}
+
+// Calls still on their way, as the hot window has them: after a restart the
+// room checks each against what it really holds (lib/summon.ts).
+export function openCalls() {
+  const list: { messageId: string; seq: number; call: Call }[] = []
+  for (const message of room().state.messages) {
+    for (const call of message.calls ?? []) {
+      if (["queued", "held", "started", "picked", "retrying"].includes(call.state)) list.push({ messageId: message.id, seq: message.seq, call })
+    }
+  }
+  return list
+}
+
+// The messages a wake was answering.
+export function callsOfRun(runId: string) {
+  return room().state.messages.filter((message) => message.calls?.some((call) => call.runId === runId)).map((message) => message.id)
+}
+
+// Whether the seat said anything in the room during that wake.
+export function saidInRun(agentId: string, runId: string) {
+  return room().state.messages.some((message) => message.runId === runId && message.authorId === agentId && message.kind !== "system")
+}
+
+// A seat spoke outside any wake of the room's (its own wait loop, its terminal,
+// its own window): the calls it took there count as answered.
+export function settleCalls(agentId: string) {
+  const ids = room().state.messages
+    .filter((message) => message.calls?.some((call) => call.id === agentId && !call.runId && (call.state === "picked" || call.state === "held")))
+    .map((message) => message.id)
+  markCalls(ids, agentId, "answered", { from: ["picked", "held"] })
+}
+
+// A wake of the room's ended for this seat, however it went.
+export function ranUntilNow(agentId: string) {
+  const agent = findAgent(agentId)
+  if (!agent) return
+  agent.ranUntil = Date.now()
+  bumpRev()
+  commit()
+}
+
+// Something the snapshot shows changed outside the room's own state.
+export function roomChanged() {
+  bumpRev()
+  emit()
 }
 
 function nextSeq() {
@@ -626,6 +1224,18 @@ function checkName(name: string | undefined): asserts name is string {
 // Mentions are kept as seat ids; the name is only how they read. A message
 // is said in current names: an @ to a seat's former name becomes its name
 // now, so who it reaches is settled when it is sent.
+// The AI that last said something in this room and still has a seat here.
+function lastSpeaker() {
+  const { agents, messages } = room().state
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.kind === "system" || message.authorId === "human") continue
+    const agent = agents.find((item) => item.id === message.authorId)
+    if (agent && !agent.demo) return agent
+  }
+  return undefined
+}
+
 function lockMentions(text: string) {
   const agents = room().state.agents
   const current = new Set(agents.map((agent) => agent.name))
@@ -649,20 +1259,323 @@ export function renameAgent(id: string, input: unknown) {
   checkName(name)
   const old = agent.name
   if (name === old) return { agent: present(agent) }
-  if (room().state.agents.some((other) => other.id !== id && other.name === name)) {
+  const current = room()
+  if (current.state.agents.some((other) => other.id !== id && other.name === name)) {
     throw new ApiError(409, `已经有人叫 ${name}，换个名字`)
   }
   agent.name = name
   agent.formerNames = [old, ...(agent.formerNames ?? []).filter((item) => item !== name && item !== old)].slice(0, 5)
   const pattern = mentionPattern(old)
-  for (const message of room().state.messages) {
-    if (message.authorId === id) message.authorName = name
-    if (message.mentions.includes(id)) message.text = message.text.replace(pattern, `@${name}`)
+  inTransaction(() => {
+    for (const message of current.state.messages) {
+      if (message.authorId === id) message.authorName = name
+      if (message.mentions.includes(id)) message.text = message.text.replace(pattern, `@${name}`)
+    }
+    dbRewriteMessages(current.id, (message) => {
+      let changed = false
+      if (message.authorId === id && message.authorName !== name) {
+        message.authorName = name
+        changed = true
+      }
+      if (message.mentions.includes(id)) {
+        const replaced = message.text.replace(pattern, `@${name}`)
+        if (replaced !== message.text) {
+          message.text = replaced
+          changed = true
+        }
+      }
+      return changed
+    })
+    for (const task of current.state.tasks) {
+      if (task.ownerId === id) {
+        task.ownerName = name
+        dbPutTask(current.id, task)
+      }
+    }
+  })
+  if (agent.profile) writeSeatMarkdown(agent.id, agent.name, agent.role, agent.profile)
+  postSystem(clip(`${old} 改名为 ${name}（@${old} 仍有效）`, 30))
+  return { agent: present(agent) }
+}
+
+// ---- Seat profile (persona & long-term memory) and cross-vendor rebinding ----
+
+export function getSeatProfile(id: string) {
+  const agent = findAgent(id)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  return {
+    agent: present(agent),
+    profile: agent.profile ?? { persona: "", memory: "", updatedAt: 0 },
+    markdownPath: seatMarkdownPath(agent.id),
   }
-  for (const task of room().state.tasks) {
-    if (task.ownerId === id) task.ownerName = name
+}
+
+export function setSeatProfile(
+  id: string,
+  input: { persona?: string; memory?: string },
+  byAgentSelf = false,
+) {
+  const agent = findAgent(id)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  const persona =
+    input.persona !== undefined
+      ? clip(input.persona.trim(), MAX_PERSONA_CHARS)
+      : (agent.profile?.persona ?? "")
+  const memory =
+    input.memory !== undefined
+      ? clip(input.memory.trim(), MAX_MEMORY_CHARS)
+      : (agent.profile?.memory ?? "")
+  const updatedAt = Date.now()
+  if (!persona && !memory) {
+    delete agent.profile
+  } else {
+    agent.profile = { persona, memory, updatedAt }
   }
-  postSystem(`${old} 改名为 ${name}，之后 @${name}；@${old} 也还能找到它`)
+  if (!byAgentSelf) agent.profileDirty = true
+  writeSeatMarkdown(agent.id, agent.name, agent.role, agent.profile)
+  bumpRev()
+  commit()
+  return {
+    agent: present(agent),
+    profile: agent.profile ?? { persona: "", memory: "", updatedAt },
+    markdownPath: seatMarkdownPath(agent.id),
+  }
+}
+
+function appendMemoryEntry(existing: string, note: string) {
+  const stamp = new Date().toISOString().slice(0, 16).replace("T", " ")
+  const formatted = note.startsWith("- ") || note.startsWith("* ") ? note : `- [${stamp}] ${note}`
+  const combined = existing.trim() ? `${existing.trim()}\n${formatted}` : formatted
+  if (combined.length <= MAX_MEMORY_CHARS) return combined
+  // Trim oldest lines when full so new lessons always land cleanly.
+  const lines = combined.split("\n")
+  while (lines.length > 1 && lines.join("\n").length > MAX_MEMORY_CHARS) {
+    lines.shift()
+  }
+  return lines.join("\n").slice(-MAX_MEMORY_CHARS)
+}
+
+export function memoryAction(input: unknown) {
+  const body = asRecord(input)
+  const actor = actorFrom(body)
+  let target: Agent | undefined
+  if (actor.type === "agent") {
+    const named = asString(body.seat)
+    target = named ? resolveAgent(named) : findAgent(actor.id)
+    if (!target) throw new ApiError(404, "没有找到对应席位")
+    const action = asString(body.action) ?? "read"
+    if (action !== "read" && target.id !== actor.id) {
+      throw new ApiError(403, "只能修改自己席位的长期记忆；看队友档案可用 action: read")
+    }
+  } else {
+    const ref = asString(body.targetId ?? body.seat)
+    if (!ref) throw new ApiError(400, "请指明席位 targetId 或 seat")
+    target = resolveAgent(ref)
+    if (!target) throw new ApiError(404, `没有叫 ${ref} 的席位`)
+  }
+
+  const action = asString(body.action) ?? "read"
+  if (action === "read") {
+    return getSeatProfile(target.id)
+  }
+  if (action === "append") {
+    const note = clip((asString(body.note ?? body.text ?? body.memory ?? body.content) ?? "").trim(), 1500)
+    if (!note) throw new ApiError(400, "要追加的记忆 note 不能为空")
+    const nextMemory = appendMemoryEntry(target.profile?.memory ?? "", note)
+    return setSeatProfile(target.id, { memory: nextMemory }, actor.type === "agent")
+  }
+  if (action === "replace") {
+    const memory = body.memory !== undefined ? (asString(body.memory) ?? "") : undefined
+    const persona =
+      actor.type === "human" && body.persona !== undefined ? (asString(body.persona) ?? "") : undefined
+    if (memory === undefined && persona === undefined) {
+      throw new ApiError(400, "replace 需要提供 memory（或由用户提供 persona）")
+    }
+    return setSeatProfile(target.id, { persona, memory }, actor.type === "agent")
+  }
+  throw new ApiError(400, "action 只能是 read、append 或 replace")
+}
+
+// Compact seat briefing injected when a session is fresh, rebound across AI
+// vendors, or after its persona/memory was edited.
+export function seatBriefing(id: string): string {
+  const agent = findAgent(id)
+  if (!agent) return ""
+  const blocks: string[] = []
+  if (agent.reboundFrom) {
+    blocks.push(
+      `【跨客户端接力说明】你正在接手席位「${agent.name}」（分工：${agent.role}）。此前该席位运行在 ${agent.reboundFrom.agentName}（${agent.reboundFrom.model}），现已切换到当前客户端继续工作，你的席位身份、待办归属和工作目录保持不变。需要查看更早的房间讨论时，可用 bench_messages（支持 q 关键词搜索或 chain 回复链）按需翻阅。`,
+    )
+  }
+  if (agent.profile?.persona?.trim()) {
+    blocks.push(`【席位职责与规范】\n${agent.profile.persona.trim()}`)
+  }
+  if (agent.profile?.memory?.trim()) {
+    blocks.push(`【席位长期记忆与备忘】（发现新的关键约定或踩坑结论时，可用 bench_memory 记录）\n${agent.profile.memory.trim()}`)
+  }
+  const ownedTasks = room().state.tasks.filter((t) => t.ownerId === id && t.status !== "done")
+  if (ownedTasks.length > 0 && (agent.reboundFrom || agent.fresh)) {
+    const taskLines = ownedTasks.map((t) => {
+      const steps = (t.steps ?? [])
+        .map((s, idx) => `  ${idx + 1}. [${s.state}] ${s.text}${s.note ? `（${s.note}）` : ""}`)
+        .join("\n")
+      const brief = t.brief ? `\n  交接记录：已完成 ${t.brief.done}；剩余 ${t.brief.left}；注意 ${t.brief.caveats}` : ""
+      return `- [${t.id}] ${t.title}（状态：${t.status}）${t.detail ? `\n  说明：${clip(t.detail, 240)}` : ""}${brief}${steps ? `\n${steps}` : ""}`
+    })
+    blocks.push(`【当前由你负责的待办】\n${taskLines.join("\n")}`)
+  }
+  return blocks.join("\n\n")
+}
+
+// Internal seat credentials & metadata for `lib/spawn.ts` when rebinding a seat
+// to another AI client while keeping the exact same seat id and token.
+export function seatCredentials(id: string) {
+  const agent = findAgent(id)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  return {
+    id: agent.id,
+    token: agent.token,
+    name: agent.name,
+    role: agent.role,
+    workdir: agent.workdir,
+    agentName: agent.agentName,
+    session: agent.session,
+    model: agent.model,
+    modelPick: agent.modelPick,
+    effortPick: agent.effortPick,
+    windowPick: agent.windowPick,
+    compactPct: agent.compactPct,
+    previousBindings: agent.previousBindings ? [...agent.previousBindings] : [],
+  }
+}
+
+export function rebindAgent(
+  id: string,
+  input: {
+    agentName: string
+    session: string
+    model: string
+    modelPick?: string | null
+    effortPick?: string | null
+    workdir?: string
+    fromRunId?: string
+  },
+) {
+  const agent = findAgent(id)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  const prevClient = agent.agentName || "未绑定"
+  const prevModel = agent.model
+  if (agent.agentName && agent.session && (agent.agentName !== input.agentName || agent.session !== input.session)) {
+    const entry: SeatBinding = {
+      agentName: agent.agentName,
+      session: agent.session,
+      model: agent.model,
+      modelPick: agent.modelPick,
+      effortPick: agent.effortPick,
+      workdir: agent.workdir,
+      switchedAt: Date.now(),
+    }
+    const rest = (agent.previousBindings ?? []).filter(
+      (b) => !(b.agentName === entry.agentName && b.session === entry.session),
+    )
+    agent.previousBindings = [entry, ...rest].slice(0, 5)
+  }
+  agent.agentName = input.agentName
+  agent.session = input.session
+  agent.token = randomBytes(18).toString("hex")
+  agent.model = clip(input.model || "默认模型", 48)
+  if (input.modelPick) agent.modelPick = input.modelPick
+  else delete agent.modelPick
+  if (input.effortPick) agent.effortPick = input.effortPick
+  else delete agent.effortPick
+  if (input.workdir) agent.workdir = input.workdir
+  agent.fresh = true
+  agent.reboundFrom = { agentName: prevClient, model: prevModel, runId: input.fromRunId }
+  agent.lastSeenAt = Date.now()
+  if (agent.status === "offline") agent.status = "idle"
+  standbyOf().delete(agent.id)
+  postSystem(clip(`${agent.name} 切到 ${input.agentName}（${clip(agent.model, 12)}）`, 30))
+  leaveOtherProjects({ agentName: input.agentName, uuid: input.session }, agent.id)
+  return { agent: present(agent), token: agent.token }
+}
+
+export function restoreAgentBinding(id: string, index: number) {
+  const agent = findAgent(id)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  const list = agent.previousBindings ?? []
+  const target = list[index]
+  if (!target) throw new ApiError(404, "没有找到这条历史会话记录")
+  const prevClient = agent.agentName || "未绑定"
+  const prevModel = agent.model
+  const nextList = list.filter((_, i) => i !== index)
+  if (agent.agentName && agent.session && (agent.agentName !== target.agentName || agent.session !== target.session)) {
+    nextList.unshift({
+      agentName: agent.agentName,
+      session: agent.session,
+      model: agent.model,
+      modelPick: agent.modelPick,
+      effortPick: agent.effortPick,
+      workdir: agent.workdir,
+      switchedAt: Date.now(),
+    })
+  }
+  agent.previousBindings = nextList.slice(0, 5)
+  agent.agentName = target.agentName
+  agent.session = target.session
+  agent.token = randomBytes(18).toString("hex")
+  agent.model = target.model
+  if (target.modelPick) agent.modelPick = target.modelPick
+  else delete agent.modelPick
+  if (target.effortPick) agent.effortPick = target.effortPick
+  else delete agent.effortPick
+  if (target.workdir) agent.workdir = target.workdir
+  // Historical sessions already exist on disk in their client, so resume rather than create.
+  agent.fresh = false
+  agent.reboundFrom = { agentName: prevClient, model: prevModel }
+  agent.lastSeenAt = Date.now()
+  if (agent.status === "offline") agent.status = "idle"
+  standbyOf().delete(agent.id)
+  postSystem(clip(`${agent.name} 切回 ${target.agentName}（${clip(target.model, 12)}）`, 30))
+  leaveOtherProjects({ agentName: target.agentName, uuid: target.session }, agent.id)
+  return { agent: present(agent), restored: target, token: agent.token }
+}
+
+// The user picks the model a seat's wakes run on; null goes back to the
+// default of its command or client. Takes effect from its next wake.
+// `window` (the most context it may hold) and `pct` (where it compacts, as a
+// share of that): undefined leaves each as it is.
+export function setSeatModel(
+  id: string,
+  pick: string | null,
+  shown: string,
+  effort: string | null = null,
+  window?: number | null,
+  pct?: number | null,
+) {
+  const agent = findAgent(id)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  const sameModel = (agent.modelPick ?? null) === pick
+  const sameEffort = (agent.effortPick ?? null) === effort
+  const sameWindow = window === undefined || (agent.windowPick ?? null) === window
+  const samePct = pct === undefined || (agent.compactPct ?? null) === pct
+  if (sameModel && sameEffort && sameWindow && samePct) return { agent: present(agent) }
+  if (pick) agent.modelPick = pick
+  else delete agent.modelPick
+  if (effort) agent.effortPick = effort
+  else delete agent.effortPick
+  if (window) agent.windowPick = window
+  else if (window === null) delete agent.windowPick
+  if (pct) agent.compactPct = pct
+  else if (pct === null) delete agent.compactPct
+  agent.model = shown
+  const said = [
+    sameModel ? "" : pick ? `用 ${clip(pick, 14)}` : "默认模型",
+    sameEffort ? "" : effort ? `强度 ${effort}` : "默认强度",
+    sameWindow ? "" : window ? `窗口 ${window / 10_000}万` : "默认窗口",
+    samePct ? "" : pct ? `${pct}%压缩` : "默认压缩",
+  ].filter(Boolean)
+  const fullModelMsg = `${agent.name} 设：${said.join("、")}（下次生效）`
+  postSystem(fullModelMsg.length <= 30 ? fullModelMsg : clip(`${agent.name} 已更新模型设置（下次生效）`, 30))
   return { agent: present(agent) }
 }
 
@@ -674,8 +1587,28 @@ function standbyOf() {
   return (room().standby ??= new Map())
 }
 
+// On standby: blocked in a wait right now, or between two waits of a loop.
+// Between waits only while its session is still there: the bridge pulses
+// every 20 s while the client runs, so a seat whose pulses stopped (a woken
+// run that called bench_wait and then ended) is woken the usual way again
+// instead of having its mentions skipped until the grace runs out.
 export function isStandby(id: string) {
-  return (standbyOf().get(id) ?? 0) > Date.now()
+  if ((waitingOf().get(id) ?? 0) > 0) return true
+  if ((standbyOf().get(id) ?? 0) <= Date.now()) return false
+  const agent = findAgent(id)
+  return Boolean(agent && Date.now() - agent.lastSeenAt < STALE_MS + 20_000)
+}
+
+// Blocked in a wait call right now: a message reaches it at once.
+export function isWaiting(id: string) {
+  return (waitingOf().get(id) ?? 0) > 0
+}
+
+// A woken run of this seat ended: whatever wait loop it ran inside that run
+// is over with it (lib/summon.ts).
+export function clearStandby(id: string) {
+  if (isWaiting(id)) return
+  if (standbyOf().delete(id)) bumpRev()
 }
 
 export function agentState(id: string): Readonly<Agent> | undefined {
@@ -690,6 +1623,63 @@ export function requireAgent(id: string, token: string) {
   return agent
 }
 
+// Guard for cross-project read-only tools (bench_overview / bench_peek): only a
+// seat sitting in the room's single reception project (front === true) may call
+// them. Seats in ordinary projects get 403; missing/bad credentials get 401.
+// Strictly read-only: updates no seenSeq, rev, or database state.
+export function requireFrontSeat(input: unknown): { seatId: string; seatName: string; frontProjectId: string } {
+  const body = asRecord(input)
+  const agentId = asString(body.agentId)
+  const token = asString(body.token)
+  if (!agentId || !token) throw new ApiError(401, "要带 agentId 和 token")
+  const projId = projectOfSeat(agentId)
+  if (!projId) throw new ApiError(401, "席位凭证不对，重新入座或检查 token")
+  const agent = inProject(projId, () => requireAgent(agentId, token))
+  const info = projectInfo(projId)
+  if (!info.front) {
+    throw new ApiError(403, "这两件跨项目工具只给「前台」房间里的席位用")
+  }
+  return { seatId: agent.id, seatName: agent.name, frontProjectId: projId }
+}
+
+// Calls in the current project that failed, were cut short on restart, or are
+// retrying right now, excluding failed/cut calls already superseded by a later
+// successful wake of that seat. Read-only.
+export function brokenCallsInRoom() {
+  const current = room()
+  const wokeBySeat = new Map(current.state.agents.map((a) => [a.id, a.wokeAt ?? 0]))
+  const out: {
+    messageId: string
+    seq: number
+    from: string
+    gist: string
+    seatId: string
+    seatName: string
+    state: CallState
+    at: number
+    note?: string
+  }[] = []
+  for (const message of current.state.messages) {
+    if (message.recalled) continue
+    for (const call of message.calls ?? []) {
+      if (call.state !== "failed" && call.state !== "cut" && call.state !== "retrying") continue
+      if (call.state !== "retrying" && call.at <= (wokeBySeat.get(call.id) ?? 0)) continue
+      out.push({
+        messageId: message.id,
+        seq: message.seq,
+        from: message.authorName,
+        gist: gist(message),
+        seatId: call.id,
+        seatName: call.name,
+        state: call.state,
+        at: call.at,
+        note: call.note,
+      })
+    }
+  }
+  return out
+}
+
 function actorFrom(input: unknown): Actor {
   const body = asRecord(input)
   const agentId = asString(body.agentId)
@@ -699,11 +1689,9 @@ function actorFrom(input: unknown): Actor {
     const agent = requireAgent(agentId, token)
     return { type: "agent", id: agent.id, name: agent.name }
   }
-  if (body.as === "human") return { type: "human", id: "human", name: "Orion" }
+  if (body.as === "human") return { type: "human", id: "human", name: userName() }
   throw new ApiError(400, "要带 agentId 和 token，或标明 as 为 human")
 }
-
-const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|avif)$/i
 
 // Paths that exist on this computer, at most 10 to a message.
 function attachmentsOf(value: unknown): Attachment[] | undefined {
@@ -716,7 +1704,7 @@ function attachmentsOf(value: unknown): Attachment[] | undefined {
     const stat = path.isAbsolute(file) ? statSync(file, { throwIfNoEntry: false }) : undefined
     if (!stat) throw new ApiError(400, `附件不存在：${file || "（没有路径）"}`)
     // What it is comes from the disk, not from what the caller said.
-    const kind = stat.isDirectory() ? "dir" : IMAGE_RE.test(file) ? "image" : "file"
+    const kind = stat.isDirectory() ? "dir" : (mediaKind(file) ?? "file")
     const name = clip(asString(entry.name) || path.basename(file), 120)
     return { kind, name, path: path.resolve(file), size: stat.isDirectory() ? undefined : stat.size } as Attachment
   })
@@ -787,6 +1775,15 @@ export function join(input: unknown) {
     if (!token || existing.token !== token) {
       throw new ApiError(409, `已经有人叫 ${name}。带上原来的 token 才能回到这个席位`)
     }
+    if (
+      link &&
+      existing.agentName &&
+      existing.session &&
+      (link.agentName !== existing.agentName || link.uuid !== existing.session) &&
+      existing.previousBindings?.some((b) => b.agentName === link.agentName && b.session === link.uuid)
+    ) {
+      throw new ApiError(409, `席位「${existing.name}」已切换到其他客户端会话，旧会话不能自动抢回；如需切回请在网页席位菜单操作`)
+    }
     if (existing.name !== name) renameAgent(existing.id, name)
     existing.model = model
     existing.role = role
@@ -826,7 +1823,7 @@ export function join(input: unknown) {
     authorName: "并坐",
     authorColor: "#8a8175",
     authorDemo: false,
-    text: `${name} 入座 · ${model} · ${role}${link ? ` · ${link.agentName}` : ""}`,
+    text: clip(`${name} 入座 · ${link ? link.agentName : model}${role ? ` · ${role}` : ""}`, 30),
     mentions: [],
   })
   bumpRev()
@@ -857,9 +1854,14 @@ export function seatCreated(input: {
   name: string
   role: string
   model: string
+  modelPick?: string | null
+  effortPick?: string | null
+  windowPick?: number | null
+  compactPct?: number | null
   agentName: string
   session: string
   workdir: string
+  autoFull?: boolean
 }) {
   if (room().state.agents.some((agent) => agent.name === input.name)) {
     throw new ApiError(409, `已经有人叫 ${input.name}，换个名字`)
@@ -876,16 +1878,44 @@ export function seatCreated(input: {
   if (agent) {
     agent.workdir = input.workdir
     agent.fresh = true
+    if (input.modelPick) agent.modelPick = input.modelPick
+    if (input.effortPick) agent.effortPick = input.effortPick
+    if (input.windowPick) agent.windowPick = input.windowPick
+    if (input.compactPct) agent.compactPct = input.compactPct
+    if (input.autoFull) agent.autoFull = true
     commit()
+    return { ...result, agent: present(agent) }
   }
   return result
 }
 
-// Its first wake went through: the session exists now.
-export function markWoken(id: string) {
+// Its wake went through: clear fresh/rebound/profile-dirty flags, unless the
+// seat was rebound to another client/session while that wake was running.
+export function markWoken(
+  id: string,
+  wokenLink?: { agentName?: string; session?: string },
+  rules?: { sig: string; at: number; short?: boolean },
+) {
   const agent = findAgent(id)
-  if (!agent?.fresh) return
+  if (!agent) return
+  if (wokenLink && (agent.agentName !== wokenLink.agentName || agent.session !== wokenLink.session)) {
+    return
+  }
+  agent.wokeAt = Date.now()
+  // What the wake said of the house rules: whole (from now on the reference)
+  // or the short reminder.
+  if (rules) {
+    agent.rulesGiven = rules.short && agent.rulesGiven
+      ? { ...agent.rulesGiven, shorts: agent.rulesGiven.shorts + 1 }
+      : { sig: rules.sig, at: rules.at, session: agent.session, shorts: 0 }
+  }
+  if (!agent.fresh && !agent.profileDirty && !agent.reboundFrom) {
+    if (rules) commit()
+    return
+  }
   agent.fresh = false
+  delete agent.profileDirty
+  delete agent.reboundFrom
   commit()
 }
 
@@ -911,11 +1941,19 @@ export function registerSession(input: unknown) {
   if (agent.demo) throw new ApiError(400, "演示席位不用报会话")
   const link = reportedLink(body)
   if (!link) throw new ApiError(400, "要一起报 agent 名和 uuid，比如 agent_name:cursor,uuid:123456")
+  if (
+    agent.agentName &&
+    agent.session &&
+    (link.agentName !== agent.agentName || link.uuid !== agent.session) &&
+    agent.previousBindings?.some((b) => b.agentName === link.agentName && b.session === link.uuid)
+  ) {
+    throw new ApiError(409, `席位「${agent.name}」已切换到其他客户端会话，旧会话不能覆盖当前绑定`)
+  }
   const changed = agent.agentName !== link.agentName || agent.session !== link.uuid
   agent.agentName = link.agentName
   agent.session = link.uuid
   agent.lastSeenAt = Date.now()
-  if (changed) postSystem(`${agent.name} 报了 ${link.agentName}`)
+  if (changed) postSystem(clip(`${agent.name} 接入 ${link.agentName}`, 30))
   else {
     bumpRev()
     commit()
@@ -925,17 +1963,17 @@ export function registerSession(input: unknown) {
 }
 
 export function summonCandidates(message: Message) {
-  if (message.kind === "system") return []
+  if (message.kind === "system" || message.recalled) return []
   const ids = new Set(namedAgentIds(message.text, room().state.agents))
   if (message.handoff?.toId) ids.add(message.handoff.toId)
   // The user replying to an agent calls it, no @ needed. Between agents a
   // reply alone doesn't: every wake's answer replies to what woke it, and
   // that would bounce back and forth.
-  if (message.authorId === "human" && message.replyTo) {
-    const answered = room().state.messages.find((item) => item.id === message.replyTo)
-    if (answered && findAgent(answered.authorId)) ids.add(answered.authorId)
-  }
+  const answered = message.authorId === "human" && message.replyTo ? findMessageAny(message.replyTo) : undefined
+  if (answered && findAgent(answered.authorId)) ids.add(answered.authorId)
   ids.delete(message.authorId)
+  // An answer the asker is waiting for in bench_ask reaches it there.
+  if (answered?.ask?.answerId === message.id && answered.ask.handed) ids.delete(answered.authorId)
   const found: { id: string; name: string; agentName?: string; session?: string }[] = []
   for (const id of ids) {
     const agent = findAgent(id)
@@ -975,6 +2013,7 @@ export function pulseAgent(id: string, status: AgentStatus, doing: string) {
   agent.status = status
   agent.doing = clip(doing, 120)
   agent.lastSeenAt = Date.now()
+  agent.statusAt = agent.lastSeenAt
   bumpRev()
   commit()
   return { agent: present(agent) }
@@ -988,14 +2027,54 @@ export function touch(id: string) {
   commit()
 }
 
-export function say(input: unknown) {
+// Files a woken seat pinned with bench_attach go out with the next thing it
+// says in that wake: its posted answer, or a bench_say. Kept in memory only.
+type Pinned = { runId: string; list: Attachment[] }
+type PinGlobal = typeof globalThis & { __benchPinned?: Map<string, Pinned> }
+
+function pinned() {
+  const store = globalThis as PinGlobal
+  store.__benchPinned ??= new Map()
+  return store.__benchPinned
+}
+
+export function pinAttachments(input: unknown) {
   const body = asRecord(input)
   const actor = actorFrom(body)
-  const attachments = attachmentsOf(body.attachments)
+  const agent = actor.type === "agent" ? findAgent(actor.id) : undefined
+  if (!agent) throw new ApiError(400, "只有席位能挂附件")
+  const run = activeRun(agent.id)
+  if (!run) throw new ApiError(409, "不在一次唤起里：直接用 bench_say 的 attachments 发")
+  const paths = Array.isArray(body.paths) ? body.paths : []
+  const added = attachmentsOf(paths.map((item) => ({ path: item }))) ?? []
+  if (added.length === 0) throw new ApiError(400, "paths 里至少给一个本机绝对路径")
+  const held = pinned().get(agent.id)
+  const before = held?.runId === run.id ? held.list : []
+  const list = [...before.filter((item) => !added.some((next) => next.path === item.path)), ...added]
+  if (list.length > 10) throw new ApiError(400, "一条消息最多带 10 个附件")
+  pinned().set(agent.id, { runId: run.id, list })
+  return { attachments: list }
+}
+
+function takePinned(agentId: string) {
+  const held = pinned().get(agentId)
+  if (!held) return []
+  pinned().delete(agentId)
+  return held.runId === activeRun(agentId)?.id ? held.list : []
+}
+
+// `final`: the room posting a wake's answer (lib/summon.ts), never from the API.
+export function say(input: unknown, { final = false }: { final?: boolean } = {}) {
+  const body = asRecord(input)
+  const actor = actorFrom(body)
+  const own = attachmentsOf(body.attachments) ?? []
+  const pins = actor.type === "agent" ? takePinned(actor.id) : []
+  const merged = [...pins.filter((item) => !own.some((next) => next.path === item.path)), ...own].slice(0, 10)
+  const attachments = merged.length ? merged : undefined
   const text = asString(body.text) ?? ""
   if (!text.trim() && !attachments) throw new ApiError(400, "消息是空的")
   const asked = asString(body.replyTo)
-  const there = (id?: string) => Boolean(id) && room().state.messages.some((message) => message.id === id)
+  const there = (id?: string) => Boolean(findMessageAny(id))
   if (asked && !there(asked)) {
     throw new ApiError(404, "要回复的那条消息不在了")
   }
@@ -1006,7 +2085,14 @@ export function say(input: unknown) {
   // Ending the round is said in the open, starts with the marker, and calls
   // nobody; from then on agents' messages wake no one until the user speaks.
   const end = Boolean(agent) && (body.end === true || text.startsWith(END_MARK))
-  const said = end ? { text: clip(text.startsWith(END_MARK) ? text : `${END_MARK}${text}`, 4000), mentions: [] } : lockMentions(clip(text, 4000))
+  let said = end ? { text: clip(text.startsWith(END_MARK) ? text : `${END_MARK}${text}`, 4000), mentions: [] } : lockMentions(clip(text, 4000))
+  // The user's call (2026-11-15, t_bd01d3c1): said by the user to nobody and
+  // answering nothing, it goes to the last AI that spoke here. The @ is
+  // written into the text so the room and the seat both see who it reached.
+  if (actor.type === "human" && !replyTo && !said.mentions.length) {
+    const last = lastSpeaker()
+    if (last) said = lockMentions(clip(`@${last.name} ${text}`, 4000))
+  }
   if (end) room().state.relayClosed = true
   else if (actor.type === "human") room().state.relayClosed = undefined
   const message = appendMessage({
@@ -1022,14 +2108,211 @@ export function say(input: unknown) {
     end: end || undefined,
     // Said during a wake, by stdout or by its own bench_say: tie it to the steps.
     runId: agent ? activeRun(agent.id)?.id : undefined,
+    runEnd: (final && Boolean(agent && activeRun(agent.id))) || undefined,
+    gist: agent ? gistFor(said.text) : undefined,
   })
   if (agent) agent.lastSeenAt = Date.now()
+  if (actor.type === "human" && replyTo) answerAsk(replyTo, message)
   commit()
   runtime().bus.emit("message", message)
+  if (end) {
+    const pid = currentProject()
+    enqueuePushEvent({
+      projectId: pid,
+      getProjectName: () => projectNameOf(pid) ?? "并坐",
+      kind: "end",
+      actor: actor.name,
+      what: "完成了本轮",
+      snippet: message.text,
+      stillValid: () => isMessageNotRecalledInProject(pid, message.id),
+    })
+  }
   return { message }
 }
 
+// The gist a reply gets as it is posted: its own first line, when the
+// rules can take one out (lib/text.ts). Otherwise none, for now: a long one
+// may get one from the summary seat (lib/summon.ts noteGistless).
+function gistFor(text: string): MessageGist | undefined {
+  const line = gistOf(text)
+  return line ? { text: line, by: "author", at: Date.now() } : undefined
+}
+
+// ---- questions to the user (bench_ask) ----
+
+const ASK_WAIT_DEFAULT_MS = 10 * 60_000
+const ASK_WAIT_MAX_MS = 13 * 60_000
+
+function askingOf() {
+  return (room().asking ??= new Set())
+}
+
+function optionsOf(value: unknown): AskOption[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new ApiError(400, "options 要是一个数组")
+  const options = value
+    .map((item) => {
+      if (typeof item === "string") return { label: clip(item.trim(), 80) }
+      const record = asRecord(item)
+      const label = clip((asString(record.label) ?? "").trim(), 80)
+      const detail = clip((asString(record.detail) ?? asString(record.description) ?? "").trim(), 200)
+      return detail ? { label, detail } : { label }
+    })
+    .filter((item) => item.label)
+  if (options.length > 6) throw new ApiError(400, "选项最多 6 个")
+  if (new Set(options.map((item) => item.label)).size !== options.length) throw new ApiError(400, "选项不能重名")
+  return options.length ? options : undefined
+}
+
+// The user's reply to an open question is its answer (even if older than HOT_MESSAGES).
+function answerAsk(questionId: string, reply: Message) {
+  const current = room()
+  const hot = current.state.messages.find((item) => item.id === questionId)
+  const question = hot ?? dbGetMessage(current.id, questionId) ?? undefined
+  if (!question?.ask || question.ask.state !== "open") return
+  question.ask = {
+    ...question.ask,
+    state: "answered",
+    answer: withAttachments(reply.text, reply.attachments),
+    answerId: reply.id,
+    answeredAt: reply.createdAt,
+    handed: askingOf().has(questionId) || undefined,
+  }
+  dbPutMessage(current.id, question)
+  bumpRev()
+}
+
+// An agent puts a question to the user: it shows in the thread as a card to
+// answer, and the asker's seat says it is waiting.
+export function askUser(input: unknown) {
+  const body = asRecord(input)
+  const actor = actorFrom(body)
+  if (actor.type !== "agent") throw new ApiError(400, "只有入座的 agent 能提问")
+  const agent = findAgent(actor.id)
+  if (!agent) throw new ApiError(404, "这个席位不在了")
+  const text = clip((asString(body.text) ?? asString(body.question) ?? "").trim(), 2000)
+  if (!text) throw new ApiError(400, "问题是空的")
+  const options = optionsOf(body.options)
+  const ask: Ask = { state: "open", options, multi: options && body.multi === true ? true : undefined }
+  const woke = activeRun(agent.id)?.replyTo
+  const message = appendMessage({
+    kind: "chat",
+    authorId: agent.id,
+    authorName: agent.name,
+    authorModel: agent.model,
+    authorColor: agent.color,
+    authorDemo: agent.demo,
+    text,
+    mentions: [],
+    ask,
+    replyTo: woke && Boolean(findMessageAny(woke)) ? woke : undefined,
+    runId: activeRun(agent.id)?.id,
+  })
+  agent.status = "blocked"
+  agent.doing = clip(`等 ${userName()} 回答：${text.replace(/\s+/g, " ")}`, 120)
+  agent.lastSeenAt = Date.now()
+  bumpRev()
+  commit()
+  runtime().bus.emit("message", message)
+  const pid = currentProject()
+  enqueuePushEvent({
+    projectId: pid,
+    getProjectName: () => projectNameOf(pid) ?? "并坐",
+    kind: "ask",
+    actor: agent.name,
+    what: "向你提问",
+    snippet: text,
+    stillValid: () => isAskStillOpenInProject(pid, message.id),
+  })
+  return { message }
+}
+
+// Block until the user answers that question, or the time is up. While this
+// waits, the answer doesn't wake the asker a second time.
+export async function awaitAnswer(input: unknown, signal?: AbortSignal) {
+  const body = asRecord(input)
+  const actor = actorFrom(body)
+  if (actor.type !== "agent") throw new ApiError(400, "只有入座的 agent 能等回答")
+  const id = asString(body.id) ?? ""
+  const question = () => findMessageAny(id)
+  const first = question()
+  if (!first?.ask) throw new ApiError(404, "这个问题不在房间里了")
+  if (first.authorId !== actor.id) throw new ApiError(403, "只能等自己提的问题")
+  const raw = Number(body.timeoutMs ?? ASK_WAIT_DEFAULT_MS)
+  const timeoutMs = Math.min(ASK_WAIT_MAX_MS, Math.max(1_000, Number.isFinite(raw) ? raw : ASK_WAIT_DEFAULT_MS))
+  const result = () => {
+    const found = question()
+    return { state: found?.ask?.state ?? "gone", answer: found?.ask?.answer, answerId: found?.ask?.answerId }
+  }
+  if (first.ask.state !== "open") return { ...result(), timedOut: false }
+  const asking = askingOf()
+  asking.add(id)
+  const timedOut = await new Promise<boolean>((resolve) => {
+    let done = false
+    const finish = (value: boolean) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      stop()
+      signal?.removeEventListener("abort", onAbort)
+      resolve(value)
+    }
+    const stop = onMessage((message) => {
+      if (message.replyTo === id && question()?.ask?.state !== "open") finish(false)
+    })
+    const timer = setTimeout(() => finish(true), timeoutMs)
+    const onAbort = () => finish(true)
+    signal?.addEventListener("abort", onAbort)
+  })
+  asking.delete(id)
+  const agent = findAgent(actor.id)
+  if (agent && agent.status === "blocked" && /^等 .+ 回答：/.test(agent.doing)) {
+    agent.status = timedOut ? "idle" : "working"
+    agent.doing = timedOut ? `问了 ${userName()}，还没回答` : `收到 ${userName()} 的回答`
+    bumpRev()
+    commit()
+  }
+  return { ...result(), timedOut }
+}
+
+// What a seat shows once its question to the user is settled (above). The
+// run that asked is still going, and its progress lines take the seat back
+// from these (summon.ts busy()); before, the seat stayed on 「收到 … 的回答」
+// for the rest of the run and after it.
+export function askSettled(doing: string) {
+  return /^收到 .+ 的回答$/.test(doing) || /^问了 .+，还没回答$/.test(doing)
+}
+
 export const END_MARK = "【本轮结束】"
+
+// The user takes back one of their own messages. Its line stays in the thread
+// as 「Orion 撤回了一条消息」; agents no longer see it anywhere. The text
+// comes back to the page that asked, so it can be edited and sent again.
+// Not a seat's: its own session still holds what it said, and the thread
+// would stop matching what it remembers.
+export function recall(input: unknown) {
+  const body = asRecord(input)
+  const actor = actorFrom(body)
+  if (actor.type !== "human") throw new ApiError(403, `只有 ${userName()} 能撤回`)
+  const current = room()
+  const targetId = asString(body.id)
+  const hot = current.state.messages.find((item) => item.id === targetId)
+  const message = hot ?? (targetId ? dbGetMessage(current.id, targetId) : null) ?? undefined
+  if (!message) throw new ApiError(404, "这条消息不在房间里了")
+  if (message.authorId !== "human") throw new ApiError(403, "只能撤回自己发的消息")
+  if (message.recalled) throw new ApiError(409, "这条已经撤回了")
+  const original = { text: message.text, attachments: message.attachments, replyTo: message.replyTo }
+  message.recalled = { at: Date.now() }
+  message.text = ""
+  message.mentions = []
+  message.attachments = undefined
+  message.ask = undefined
+  message.gist = undefined
+  dbPutMessage(current.id, message)
+  bumpRev()
+  commit()
+  return { message, original }
+}
 
 export function relayClosed() {
   return room().state.relayClosed === true
@@ -1049,17 +2332,94 @@ export function postSystem(text: string) {
   return message
 }
 
+// After a restart: the wakes it cut off, with a button each to wake them again.
+export function postInterrupted(text: string, interrupted: InterruptedRun[]) {
+  const message = appendMessage({
+    kind: "system",
+    authorId: "room",
+    authorName: "并坐",
+    authorColor: "#8a8175",
+    authorDemo: false,
+    text: clip(text, 500),
+    mentions: [],
+    interrupted,
+  })
+  commit()
+  return message
+}
+
+// The note and card for a wake that ended on the usage limit.
+export function postLimited(text: string, limited: LimitedRun) {
+  const message = appendMessage({
+    kind: "system",
+    authorId: "room",
+    authorName: "并坐",
+    authorColor: "#8a8175",
+    authorDemo: false,
+    text: clip(text, 500),
+    mentions: [],
+    limited,
+  })
+  commit()
+  return message
+}
+
+// Where the card has got to; false if it is no longer in this room.
+export function markLimited(runId: string, patch: Partial<LimitedRun>) {
+  const current = room()
+  for (const message of current.state.messages) {
+    if (message.limited?.runId !== runId) continue
+    Object.assign(message.limited, patch)
+    dbPutMessage(current.id, message)
+    bumpRev()
+    commit()
+    return true
+  }
+  const older = dbFindMessageByRunField(current.id, (m) => m.limited?.runId === runId)
+  if (older?.limited) {
+    Object.assign(older.limited, patch)
+    dbPutMessage(current.id, older)
+    bumpRev()
+    commit()
+    return true
+  }
+  return false
+}
+
+export function markInterruptedResumed(runId: string, at: number) {
+  const current = room()
+  for (const message of current.state.messages) {
+    const item = message.interrupted?.find((entry) => entry.runId === runId)
+    if (!item) continue
+    item.resumedAt = at
+    dbPutMessage(current.id, message)
+    bumpRev()
+    commit()
+    return
+  }
+  const older = dbFindMessageByRunField(current.id, (m) => Boolean(m.interrupted?.some((entry) => entry.runId === runId)))
+  const olderItem = older?.interrupted?.find((entry) => entry.runId === runId)
+  if (older && olderItem) {
+    olderItem.resumedAt = at
+    dbPutMessage(current.id, older)
+    bumpRev()
+    commit()
+  }
+}
+
 function appendMessage(input: Omit<Message, "id" | "seq" | "createdAt">) {
+  const current = room()
   const message: Message = {
     ...input,
     id: uid("m"),
     seq: nextSeq(),
     createdAt: Date.now(),
   }
-  const state = room().state
+  dbPutMessage(current.id, message)
+  const state = current.state
   state.messages.push(message)
-  if (state.messages.length > 400) {
-    state.messages.splice(0, state.messages.length - 400)
+  if (state.messages.length > HOT_MESSAGES) {
+    state.messages.splice(0, state.messages.length - HOT_MESSAGES)
   }
   return message
 }
@@ -1075,7 +2435,12 @@ export function inbox(input: unknown) {
   if (!Number.isFinite(after) || after < 0) {
     throw new ApiError(400, "after 要是一个不小于 0 的数字")
   }
-  const pending = room().state.messages.filter((message) => message.seq > after)
+  const current = room()
+  const firstHotSeq = current.state.messages[0]?.seq
+  const pending =
+    firstHotSeq !== undefined && after < firstHotSeq - 1
+      ? dbLoadMessagesAfter(current.id, after, 101)
+      : current.state.messages.filter((message) => message.seq > after && !message.recalled)
   const fresh = pending.slice(0, 100)
   const cursor = fresh.at(-1)?.seq ?? after
   agent.lastSeenAt = Date.now()
@@ -1100,19 +2465,27 @@ export function inbox(input: unknown) {
 // Everything said since this seat last looked, newest kept when it runs past
 // `limit` characters, and marks it as seen. Join and leave notices are left
 // out; lines aimed at the seat are starred so they stand out in a long batch.
-export function catchUp(id: string, limit: number) {
+export function catchUp(id: string, limit: number, omitIds?: ReadonlySet<string>) {
   const agent = findAgent(id)
   if (!agent) return { text: "", skipped: 0 }
-  const { messages, seq } = room().state
-  const unseen = messages.filter(
-    (message) => message.seq > (agent.seenSeq ?? 0) && message.kind !== "system" && message.authorId !== id,
-  )
+  const current = room()
+  const { messages, seq } = current.state
+  const seen = agent.seenSeq ?? 0
+  const firstHotSeq = messages[0]?.seq
+  const unseen = (
+    firstHotSeq !== undefined && seen < firstHotSeq - 1
+      ? dbLoadTalkAfter(current.id, seen).filter((message) => message.authorId !== id)
+      : messages.filter(
+          (message) =>
+            message.seq > seen && message.kind !== "system" && message.authorId !== id && !message.recalled,
+        )
+  ).filter((message) => !omitIds?.has(message.id))
   const lines: string[] = []
   let size = 0
   let index = unseen.length - 1
   for (; index >= 0; index--) {
     const message = unseen[index]
-    const line = (isForAgent(message, id, messages) ? "★ " : "") + talkLine(message)
+    const line = (isForAgent(message, id, messages) ? "★ " : "") + talkLine(message, true, id)
     if (lines.length > 0 && size + line.length > limit) break
     lines.unshift(line)
     size += line.length
@@ -1120,7 +2493,7 @@ export function catchUp(id: string, limit: number) {
   agent.seenSeq = seq
   commit()
   const skipped = index + 1
-  return { text: lines.join("\n\n"), skipped, summary: skipped > 0 ? room().state.summary : undefined }
+  return { text: lines.join("\n\n"), skipped, summary: skipped > 0 ? current.state.summary : undefined }
 }
 
 // What a summary writer works from: the last summary and the talk after it.
@@ -1142,8 +2515,8 @@ export function summaryJob() {
   return room().summaryJob
 }
 
-export function startSummaryJob(agentId: string, upToSeq: number) {
-  room().summaryJob = { agentId, upToSeq }
+export function startSummaryJob(agentId: string, upToSeq: number, flowsAt?: Record<string, number>) {
+  room().summaryJob = { agentId, upToSeq, flowsAt }
   bumpRev()
   commit()
 }
@@ -1155,11 +2528,15 @@ export function endSummaryJob(agentId: string) {
   commit()
 }
 
-export function saveSummary(text: string, by: string, upToSeq = room().state.seq) {
-  const clean = text.trim()
+// `flowsAt`: the 「流程」 pieces the writer was asked about (lib/flow-summary.ts);
+// their summaries come after the summary proper and are kept apart from it.
+export function saveSummary(text: string, by: string, upToSeq = room().state.seq, flowsAt?: Record<string, number>) {
+  const { main, flows } = splitFlowSummaries(text)
+  const clean = main.trim()
   if (!clean) throw new ApiError(400, "摘要是空的")
   const state = room().state
-  state.summary = { text: clip(clean, 8000), upToSeq, by, at: Date.now() }
+  const kept = mergeFlowSummaries(state.summary?.flows, flows, flowsAt, by)
+  state.summary = { text: clip(clean, 8000), upToSeq, by, at: Date.now(), ...(Object.keys(kept).length > 0 ? { flows: kept } : {}) }
   bumpRev()
   commit()
   return state.summary
@@ -1174,8 +2551,8 @@ export function summaryAction(input: unknown) {
   if (actor.type === "agent") {
     if (action !== "write") throw new ApiError(400, "agent 只能 write 摘要")
     const job = room().summaryJob
-    const upTo = job?.agentId === actor.id ? job.upToSeq : undefined
-    return { summary: saveSummary(asString(body.text) ?? "", actor.name, upTo) }
+    const mine = job?.agentId === actor.id
+    return { summary: saveSummary(asString(body.text) ?? "", actor.name, mine ? job.upToSeq : undefined, mine ? job.flowsAt : undefined) }
   }
   if (action === "skip") {
     room().state.summarySkipSeq = room().state.seq
@@ -1195,7 +2572,9 @@ function isForAgent(message: Message, agentId: string, messages: Message[]) {
   if (message.mentions.includes(agentId)) return true
   if (message.handoff?.toId === agentId) return true
   if (!message.replyTo) return false
-  return messages.some((item) => item.id === message.replyTo && item.authorId === agentId)
+  const hit = messages.find((item) => item.id === message.replyTo)
+  if (hit) return hit.authorId === agentId
+  return findMessageAny(message.replyTo)?.authorId === agentId
 }
 
 function withActor(actor: Actor, input: Record<string, unknown>) {
@@ -1205,8 +2584,12 @@ function withActor(actor: Actor, input: Record<string, unknown>) {
   return { ...input, agentId: agent.id, token: agent.token }
 }
 
-export function sayAs(actor: Actor, input: { text: string; replyTo?: string }) {
-  return say(withActor(actor, input))
+export function sayAs(
+  actor: Actor,
+  input: { text: string; replyTo?: string; attachments?: { path: string }[] },
+  options: { final?: boolean } = {},
+) {
+  return say(withActor(actor, input), options)
 }
 
 export function createTaskAs(
@@ -1237,6 +2620,14 @@ function stepsFrom(value: unknown, by: string, now: number): TaskStep[] {
     .map((item) => asString(item))
     .filter((text): text is string => Boolean(text))
     .map((text) => ({ id: uid("s"), text: clip(text, 120), state: "todo", by, at: now, updatedAt: now }))
+}
+
+function moveStep(step: TaskStep, state: TaskStepState, by: string, now: number, note?: string) {
+  step.state = state
+  step.by = by
+  step.updatedAt = now
+  step.doneAt = state === "done" ? now : undefined
+  step.note = note
 }
 
 export function createTask(input: unknown) {
@@ -1276,9 +2667,9 @@ export function createTask(input: unknown) {
       },
     ],
   }
-  const state = room().state
-  state.tasks.push(task)
-  if (state.tasks.length > 200) state.tasks.splice(0, state.tasks.length - 200)
+  const current = room()
+  current.state.tasks.push(task)
+  dbPutTask(current.id, task)
   commit()
   return { task }
 }
@@ -1288,11 +2679,38 @@ export function actOnTask(input: unknown) {
   const actor = actorFrom(body)
   const taskId = asString(body.taskId)
   if (!taskId) throw new ApiError(400, "缺少任务 id")
-  const task = room().state.tasks.find((item) => item.id === taskId)
+  const current = room()
+  const task = current.state.tasks.find((item) => item.id === taskId)
   if (!task) throw new ApiError(404, "没有这条任务")
   const action = asString(body.action)
   const note = clip(asString(body.note) ?? "", 500)
   const now = Date.now()
+  const wasWaitingReview = awaitingReview(task)
+  // A check to start after this is saved (review, below).
+  let wanted: { project: string; taskId: string; at: number } | undefined
+
+  // A copy to carry on in: the same title, detail and steps (all to do again),
+  // as a new task. The original is not touched.
+  if (action === "fork") {
+    const owner = task.ownerId ? findAgent(task.ownerId) : undefined
+    const { task: copy } = createTask({
+      ...body,
+      title: task.title,
+      detail: task.detail,
+      owner: owner?.name,
+      steps: (task.steps ?? []).map((step) => step.text),
+    })
+    copy.forkedFrom = { id: task.id, title: task.title }
+    copy.history[0].note = `复制自「${task.title}」（${task.id}）${copy.history[0].note ? `，${copy.history[0].note}` : ""}`
+    dbPutTask(current.id, copy)
+    commit()
+    return { task: copy }
+  }
+  // A finished task is a record: nothing on it changes (steps, owner, review,
+  // notes). To go on, copy it.
+  if (task.status === "done") {
+    throw new ApiError(409, "这条待办已经完成，不能再改。要接着做，用 fork 复制一份新的（页面上点「复制一份」），或者用 bench_task 新建一条")
+  }
 
   if (action === "claim") {
     if (actor.type !== "agent") throw new ApiError(400, "人不能把自己认成负责人，请交给一个 agent")
@@ -1304,6 +2722,9 @@ export function actOnTask(input: unknown) {
     task.status = "doing"
     task.history.push({ at: now, actor: actor.name, action: "认领", note: note || "接下来由我做" })
   } else if (action === "done") {
+    if (actor.type === "agent" && task.steps?.some((step) => isReviewStep(step) && step.state !== "done")) {
+      throw new ApiError(403, `这条还等 ${userName()} 验收：用 review 请他验收，他点通过才算完成`)
+    }
     task.status = "done"
     task.history.push({ at: now, actor: actor.name, action: "完成", note: note || "这阶段做完了" })
   } else if (action === "block") {
@@ -1365,6 +2786,60 @@ export function actOnTask(input: unknown) {
     })
     task.updatedAt = now
     task.seq = message.seq
+    dbPutTask(current.id, task)
+    commit()
+    runtime().bus.emit("message", message)
+    return { task, message }
+  } else if (action === "review") {
+    // Done on the agent's side: the task waits for the user's sign-off.
+    const again = task.review?.state === "waiting"
+    task.review = { state: "waiting", at: now, by: actor.name, note: note || undefined }
+    for (const step of task.steps ?? []) {
+      if (isReviewStep(step) && step.state !== "done") moveStep(step, "doing", actor.name, now)
+    }
+    task.history.push({ at: now, actor: actor.name, action: "请验收", note: note || `做完了，等 ${userName()} 验收` })
+    // 「请验收时先复验」: once per request. Asking again while it still waits
+    // keeps the check there is; after a send-back it is checked anew.
+    if (!(again && task.check)) {
+      const checker = checkerSeat()
+      task.check = undefined
+      if (checker && checker.id === task.ownerId) {
+        task.check = { state: "skipped", by: checker.id, name: checker.name, note: `复验人 ${checker.name} 就是这条的负责人，这次跳过`, at: now }
+      } else if (checker) {
+        task.check = { state: "queued", by: checker.id, name: checker.name, at: now }
+        wanted = { project: current.id, taskId: task.id, at: now }
+      }
+    }
+  } else if (action === "pass" || action === "reject") {
+    if (actor.type !== "human") throw new ApiError(403, `验收只有 ${userName()} 能点：做完了用 review 请他验收`)
+    const pass = action === "pass"
+    if (!pass && !note) throw new ApiError(400, "打回要写一句原因，负责人照着改")
+    task.review = { state: pass ? "passed" : "rejected", at: now, by: actor.name, note: note || undefined }
+    for (const step of task.steps ?? []) {
+      if (isReviewStep(step)) moveStep(step, pass ? "done" : "todo", actor.name, now, note || (pass ? "验收通过" : undefined))
+    }
+    task.status = pass ? "done" : "doing"
+    task.history.push({ at: now, actor: actor.name, action: pass ? "验收通过" : "打回", note })
+    // Said in the room as the user. Sending it back calls the owner, who wakes
+    // and works from the reason; passing it calls nobody.
+    room().state.relayClosed = undefined
+    const owner = task.ownerId ? findAgent(task.ownerId) : undefined
+    const message = appendMessage({
+      kind: "chat",
+      authorId: actor.id,
+      authorName: actor.name,
+      authorColor: "#1f1a14",
+      authorDemo: false,
+      text: pass
+        ? `验收通过「${task.title}」${note ? `：${note}` : ""}`
+        : `${owner ? `@${owner.name} ` : ""}打回「${task.title}」：${note}`,
+      mentions: !pass && owner ? [owner.id] : [],
+      taskId: task.id,
+      verdict: { taskId: task.id, state: pass ? "passed" : "rejected", ownerId: task.ownerId ?? undefined },
+    })
+    task.updatedAt = now
+    task.seq = message.seq
+    dbPutTask(current.id, task)
     commit()
     runtime().bus.emit("message", message)
     return { task, message }
@@ -1387,11 +2862,10 @@ export function actOnTask(input: unknown) {
       if (!step) throw new ApiError(404, `没有第 ${String(ref)} 步`)
       const state = asString(body.state) as TaskStepState | undefined
       if (!state || !STEP_STATES.has(state)) throw new ApiError(400, "state 只能是 todo、doing 或 done")
-      step.state = state
-      step.by = actor.name
-      step.updatedAt = now
-      step.doneAt = state === "done" ? now : undefined
-      step.note = note || undefined
+      if (actor.type === "agent" && state === "done" && isReviewStep(step)) {
+        throw new ApiError(403, `验收这一步只有 ${userName()} 能勾：做完了用 bench_task_update 的 review 请他验收，他在右栏点通过或打回`)
+      }
+      moveStep(step, state, actor.name, now, note || undefined)
       task.history.push({
         at: now,
         actor: actor.name,
@@ -1401,32 +2875,52 @@ export function actOnTask(input: unknown) {
       if (task.status === "open" && state !== "todo") task.status = "doing"
     }
   } else {
-    throw new ApiError(400, "action 只能是 claim、done、block、handoff 或 step")
+    throw new ApiError(400, `action 只能是 claim、done、block、handoff、step、review、fork，或 ${userName()} 的 pass、reject`)
   }
 
   task.updatedAt = now
   task.seq = nextSeq()
+  dbPutTask(current.id, task)
   commit()
+  if (wanted) runtime().bus.emit("check", wanted)
+  if (!wasWaitingReview && awaitingReview(task)) {
+    const pid = current.id
+    const tid = task.id
+    enqueuePushEvent({
+      projectId: pid,
+      getProjectName: () => projectNameOf(pid) ?? "并坐",
+      kind: "review",
+      actor: actor.name,
+      what: `请你验收「${clip(task.title, 28)}」`,
+      snippet: note || task.detail || task.title,
+      stillValid: () => isTaskStillWaitingReviewInProject(pid, tid),
+    })
+  }
   return { task }
 }
 
 export function removeAgent(id: string, silent = false, note?: string) {
-  const state = room().state
+  const current = room()
+  const state = current.state
   const agent = state.agents.find((item) => item.id === id)
   if (!agent) throw new ApiError(404, "这个席位不在了")
   const now = Date.now()
-  for (const task of state.tasks) {
-    if (task.ownerId === agent.id && task.status !== "done") {
-      task.status = "blocked"
-      task.updatedAt = now
-      task.history.push({
-        at: now,
-        actor: "并坐",
-        action: "卡住",
-        note: `${note ?? `${agent.name} 离席`}，这阶段先停着`,
-      })
+  inTransaction(() => {
+    for (const task of state.tasks) {
+      if (task.ownerId === agent.id && task.status !== "done") {
+        task.status = "blocked"
+        task.updatedAt = now
+        task.history.push({
+          at: now,
+          actor: "并坐",
+          action: "卡住",
+          note: `${note ?? `${agent.name} 离席`}，这阶段先停着`,
+        })
+        dbPutTask(current.id, task)
+      }
     }
-  }
+    dbDeleteSeat(agent.id)
+  })
   state.agents = state.agents.filter((item) => item.id !== agent.id)
   standbyOf().delete(agent.id)
   if (!silent) {
@@ -1478,10 +2972,20 @@ export async function waitFor(input: unknown, signal?: AbortSignal) {
   const id = agent.id
   standbyOf().set(id, Date.now() + timeoutMs + STANDBY_GRACE_MS)
 
-  const pending = () =>
-    room().state.messages.some((message) => message.seq > after && isForAgent(message, id, room().state.messages))
+  const pending = () => {
+    const current = room()
+    const firstHotSeq = current.state.messages[0]?.seq
+    const source =
+      firstHotSeq !== undefined && after < firstHotSeq - 1
+        ? dbLoadMessagesAfter(current.id, after, 100)
+        : current.state.messages
+    return source.some((message) => message.seq > after && isForAgent(message, id, current.state.messages))
+  }
   const reply = (timedOut: boolean) => ({ ...inbox({ agentId, token, after }), timedOut })
-  if (pending()) return reply(false)
+  if (pending()) {
+    standbyOf().set(id, Date.now() + STANDBY_GRACE_MS)
+    return reply(false)
+  }
 
   const waiting = waitingOf()
   waiting.set(id, (waiting.get(id) ?? 0) + 1)
@@ -1507,6 +3011,9 @@ export async function waitFor(input: unknown, signal?: AbortSignal) {
   const left = (waiting.get(id) ?? 1) - 1
   if (left > 0) waiting.set(id, left)
   else waiting.delete(id)
+  // Counted from now, not from when the wait began: a wait answered early
+  // used to leave the seat "on standby" for its whole timeout plus the grace.
+  if (left <= 0) standbyOf().set(id, Date.now() + STANDBY_GRACE_MS)
   if (!findAgent(id)) throw new ApiError(404, "这个席位不在了")
   if (signal?.aborted) {
     bumpRev()
@@ -1536,7 +3043,9 @@ export function debugClearSummary() {
 }
 
 export function resetRoom() {
-  room().state = emptyState()
+  const current = room()
+  dbResetProjectRoom(current.id)
+  current.state = emptyState()
   standbyOf().clear()
   commit()
   return snapshot()
