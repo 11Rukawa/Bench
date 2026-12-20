@@ -231,8 +231,8 @@ case "$kind" in
       pnode="$(cygpath -w "$node")"
       pscript="$(cygpath -w "$script")"
     fi
-    "$bin" mcp remove bench >/dev/null 2>&1 || true
-    "$bin" mcp add bench -- "$pnode" "$pscript" --agent pi
+    MSYS_NO_PATHCONV=1 "$bin" mcp remove bench >/dev/null 2>&1 || true
+    MSYS_NO_PATHCONV=1 "$bin" mcp add bench -- "$pnode" "$pscript" --agent pi
     ;;
   codex)
     bin="$(command -v codex || "$node" "$root_node/scripts/codex-bin.mjs" --bundled || true)"

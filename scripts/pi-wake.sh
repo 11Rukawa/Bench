@@ -23,6 +23,21 @@ if command -v cygpath >/dev/null 2>&1; then
   file="$(cygpath -w "$file")"
 fi
 
+# 支持通过 BENCH_PROMPT_FILE 传入长提示，避免参数过长或 Windows 转义截断。
+args=()
+prompt_text=""
+if [[ -n "${BENCH_PROMPT_FILE:-}" && -f "$BENCH_PROMPT_FILE" ]]; then
+  prompt_text="$(cat "$BENCH_PROMPT_FILE")"
+fi
+for arg in "$@"; do
+  if [[ "$arg" == "@BENCH_PROMPT_FILE" && -n "${BENCH_PROMPT_FILE:-}" && -f "$BENCH_PROMPT_FILE" ]]; then
+    args+=("$prompt_text")
+  else
+    args+=("$arg")
+  fi
+done
+
 # 这一轮新起的 bench MCP 进程靠 BENCH_UUID 认回这个会话。
+export MSYS_NO_PATHCONV=1
 export BENCH_UUID="$session"
-exec "$bin" --session "$file" --print "$@"
+exec "$bin" --session "$file" --print "${args[@]}"

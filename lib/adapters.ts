@@ -140,7 +140,11 @@ export function installed(command: string) {
     if (!executable(resolved)) return false
     // Wrapper scripts in scripts/ exist in the repo even when the underlying CLI
     // isn't installed on this machine.
-    if (path.basename(resolved) === "agy-wake.sh") return whereIs("agy") !== null
+    const base = path.basename(resolved)
+    if (base === "agy-wake.sh") return whereIs("agy") !== null
+    if (base === "pi-wake.sh") {
+      return whereIs("pi") !== null || executable(path.join(os.homedir(), ".pi", "agent", "bin", "pi"))
+    }
     return true
   }
   const names = commandNames(expanded)
