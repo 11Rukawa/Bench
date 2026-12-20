@@ -1,7 +1,7 @@
 // Exercise the production workflow runner across two processes sharing a temporary room.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { register } from "node:module"
 import os from "node:os"
 import path from "node:path"
@@ -115,7 +115,7 @@ if (phase === "prepare" || phase === "recover") {
   assert.deepEqual(nodes.map((n) => n.output), ["Finished output", "Executing output", "Queued output"])
   assert.deepEqual(nodes.map((n) => n.attempt), [1, 2, 2])
 } else {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "bench-workflow-restart-"))
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "bench-workflow-restart-")))
   try {
     writeFileSync(path.join(dir, "agents.json"), JSON.stringify({
       agents: [{ name: "restartmock", command: "node fake.mjs {uuid}", reply: "stdout" }],
